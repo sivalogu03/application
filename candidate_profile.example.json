@@ -1,0 +1,177 @@
+{
+  "name": "Alex Candidate",
+  "first_name": "Alex",
+  "last_name": "Candidate",
+  "domain": "General",
+  "headline": "Senior Specialist",
+  "resume_headline": "Full Stack Software Engineer | React, TypeScript, Node.js, Python, SQL",
+  "current_location": "Bengaluru, Karnataka, India",
+  "city": "Bengaluru",
+  "state": "Karnataka",
+  "country": "India",
+  "email": "alex.candidate@example.com",
+  "phone": "+91 9000000000",
+  "linkedin_url": "https://www.linkedin.com/in/example-candidate",
+  "github_url": "https://github.com/example-candidate",
+  "portfolio_url": "https://example.com",
+  "years_of_experience": 5,
+  "current_company": "Example Corp",
+  "current_role": "Software Engineer",
+  "notice_period": "Immediate / 15-30 days negotiable",
+  "work_authorization": "Authorized to work in India",
+  "languages": [
+    "English"
+  ],
+  "target_locations": [
+    "Bengaluru",
+    "Chennai",
+    "Hyderabad",
+    "Pune"
+  ],
+  "location_aliases": {
+    "Bengaluru": ["bengaluru", "bangalore", "blr"],
+    "Chennai": ["chennai", "madras"],
+    "Hyderabad": ["hyderabad", "hyd"],
+    "Pune": ["pune"]
+  },
+  "allow_remote": false,
+  "target_roles": [
+    "Senior Specialist",
+    "Operations Analyst",
+    "Team Lead"
+  ],
+  "skills": [
+    "Project Management",
+    "Data Analysis",
+    "Stakeholder Communication",
+    "Process Improvement"
+  ],
+  "skill_aliases": {
+    "Project Management": ["project management", "program management", "pmp"],
+    "Data Analysis": ["data analysis", "excel", "reporting", "sql"]
+  },
+  "experience": [
+    {
+      "company": "Example Corp",
+      "role": "Senior Specialist",
+      "location": "Bengaluru",
+      "period": "2021 - Present",
+      "highlights": [
+        "Led cross-functional projects delivering measurable operational and quality improvements."
+      ]
+    }
+  ],
+  "education": [
+    {
+      "degree": "Bachelor Degree",
+      "institution": "Example University",
+      "year": "2021"
+    }
+  ],
+  "selected_projects": [
+    "Example Operations Initiative"
+  ],
+  "notable_projects": [
+    "Example Operations Initiative"
+  ],
+  "certifications": [],
+  "summary": "Experienced specialist delivering measurable operational and project outcomes.",
+  "experience_summary": "5+ years leading operations, analysis, and cross-functional initiatives.",
+  "resume_file": "resume.pdf",
+  "role_resume_templates": {
+    "default": "resume.pdf"
+  },
+  "unpossessed_credentials": [
+    "green card",
+    "us citizen",
+    "u.s. citizen",
+    "h1b",
+    "h-1b",
+    "security clearance",
+    "top secret",
+    "phd",
+    "doctorate",
+    "chartered accountant",
+    "cpa license"
+  ],
+  "screening_answers": {
+    "notice_period": "Immediate / 15-30 days negotiable",
+    "notice_period_days": 15,
+    "notice_period_range_days": "15-30",
+    "serving_notice_period": "No",
+    "immediate_joiner": "Yes",
+    "current_ctc": "6 LPA",
+    "current_ctc_numeric": 600000,
+    "current_ctc_lpa": 6.0,
+    "expected_ctc": "8 LPA",
+    "expected_ctc_numeric": 800000,
+    "expected_ctc_lpa": 8.0,
+    "expected_ctc_range": "7 LPA - 9 LPA negotiable",
+    "min_acceptable_ctc_lpa": 6.5,
+    "salary_currency": "INR",
+    "total_experience_years": 5,
+    "relevant_experience_years": 5,
+    "skill_experience_years": {
+      "React": 4,
+      "TypeScript": 3,
+      "JavaScript": 5,
+      "Node.js": 3,
+      "SQL": 5
+    },
+    "willing_to_relocate": "Yes",
+    "preferred_locations": ["Bengaluru", "Chennai"],
+    "willing_to_work_onsite_or_hybrid": "Yes",
+    "willing_to_commute": "Yes",
+    "work_authorization": "Yes",
+    "authorized_to_work_in_india": "Yes",
+    "require_sponsorship": "No",
+    "visa_sponsorship": "No",
+    "highest_education": "Bachelor of Science, Computer Science",
+    "graduation_year": "2021",
+    "current_company": "Example Corp",
+    "current_designation": "Senior Specialist",
+    "languages_known": "English",
+    "gender": "Prefer not to say",
+    "diversity_prefer_not_to_say": "Prefer not to say",
+    "disability_status": "Prefer not to say",
+    "veteran_status": "Prefer not to say",
+    "background_check_consent": "Yes",
+    "privacy_policy_consent": "Yes"
+  },
+  "search_config": {
+    "keywords": [
+      "Senior Specialist",
+      "Operations Analyst"
+    ],
+    "company_career_pages": []
+  },
+  "preferences": {
+    "min_match_score": 70,
+    "min_acceptable_ctc_lpa": 6.5,
+    "expected_ctc_range": "7 LPA - 9 LPA negotiable",
+    "min_applicants": 0,
+    "max_applicants": 20,
+    "max_job_age_hours": 24,
+    "min_experience_filter_years": 5,
+    "dedup_window_days": 60,
+    "follow_up_days": [0, 3, 7],
+    "scan_interval_seconds": 300,
+    "scan_interval_min_seconds": 300,
+    "scan_interval_max_seconds": 300,
+    "max_open_tabs": 10,
+    "priority_fresh_hours": 6,
+    "priority_max_applicants": 10,
+    "max_corporate_per_portal": 5,
+    "daily_submit_caps": {
+      "linkedin": 35,
+      "naukri": 50,
+      "indeed": 40,
+      "corporate": 100
+    }
+  },
+  "chrome_profile": {
+    "display_name": "Your Chrome Name",
+    "email": "you@example.com",
+    "cdp_url": "http://127.0.0.1:9222"
+  }
+}

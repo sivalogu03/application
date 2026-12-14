@@ -1,0 +1,18 @@
+services:
+  job-pilot:
+    build: .
+    container_name: job-pilot
+    restart: unless-stopped
+    shm_size: "1gb"
+    environment:
+      - DISPLAY=:99
+      - JOB_PILOT_DOCKER=1
+      - DASHBOARD_HOST=0.0.0.0
+      - DASHBOARD_PORT=8765
+      - DASHBOARD_PIN=auto
+      - AUTO_START=0
+    ports:
+      - "8765:8765"   # Mobile & Desktop Web CRM Dashboard
+      - "6080:6080"   # noVNC Live Browser View (solve CAPTCHAs from phone)
+    volumes:
+      - ./:/app
