@@ -16,3 +16,4 @@ __pycache__/
 .pw_profile/
 WORKFLOW.md
 *.log
+backups/

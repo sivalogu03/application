@@ -78,6 +78,7 @@ Start 24/7 Autopilot     | .\start              | ./start.sh
 Check Status & Quotas    | .\status             | ./status.sh
 Stop & Save Report       | .\stop               | ./stop.sh
 Open Web & Mobile CRM    | .\dashboard          | ./dashboard.sh
+Safe Backup & Update     | .\update             | ./update.sh
 
 Tip: Don't like editing terminal prompts? Run .\dashboard (or ./dashboard.sh)
 and visit http://127.0.0.1:8765/profile to upload your resume.pdf and
@@ -95,10 +96,10 @@ Terminal prints:
   Mobile Login PIN : 123456
 
 Open that link on your iPhone/Android phone, enter the 6-digit PIN, and:
-- Start or Stop the autopilot remotely
-- See an immediate banner whenever Chrome pauses for CAPTCHA or OTP
-- Update interview stages (Applied -> Assessment -> HR Call -> Tech Round -> Offer)
-- Copy LinkedIn connection notes and cold emails in one tap
+- Start or Stop the autopilot remotely and view /analytics conversion rates
+- See an immediate alert when Chrome hits CAPTCHA/OTP or a <24h/<1h deadline
+- Practice 8-10 JD-grounded questions under /prep & download .ics invites
+- Update interview stages, click Block Company (exclusions), & copy outreach
 
 ----------------------------------------------------------------------
 PHONE-ONLY CLOUD VPS MODE (DOCKER + NOVNC)

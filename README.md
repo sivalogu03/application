@@ -57,7 +57,8 @@ All commands support **`--user <name>`** for isolated multi-user workspaces unde
 | **Start 24/7 Autopilot** | `.\start` | `./start.sh` | Sets `run_state.flag` to `RUNNING`, starts the background 5-minute scan daemon, waits to confirm PID liveness. Supports `--verify-logins`, `--user <name>`. |
 | **Check Status & Quotas** | `.\status` | `./status.sh` | Shows `RUNNING`/`STOPPED`, Daemon PID liveness, active Chrome CDP profile, application counts, remaining daily platform quotas, and recent logs. Supports `--user <name>`. |
 | **Stop Autopilot Cleanly** | `.\stop` | `./stop.sh` | Sets `run_state.flag` to `STOPPED`, stops daemon without closing Chrome, prints session report table, and saves `logs/last_session_report.md`. Supports `--user <name>`. |
-| **Open Web & Mobile CRM** | `.\dashboard` | `./dashboard.sh` | Starts CRM & profile editor on `http://127.0.0.1:8765`. Add `--host 0.0.0.0 --pin auto` for PIN-protected mobile/LAN access, `--port <num>`, `--open`, `--user <name>`. |
+| **Open Web & Mobile CRM** | `.\dashboard` | `./dashboard.sh` | Starts CRM, `/analytics` conversion telemetry, `/prep` interview drill, `/profile` editor, `.ics` export, and **Block Company** controls on `http://127.0.0.1:8765`. Add `--host 0.0.0.0 --pin auto` for PIN-protected mobile/LAN access, `--port <num>`, `--open`, `--user <name>`. |
+| **Safe Self-Updater** | `.\update` | `./update.sh` | Snapshots `candidate_profile.json`, `applied_jobs.json`, and `logs/` into `backups/<timestamp>/` before running `git pull --ff-only origin main` and syncing `requirements.txt`. |
 | **Cloud / Phone-Only Mode** | `docker compose up -d --build` | `docker compose up -d --build` | Launches Web CRM on port `8765` (auto PIN in `docker compose logs`) and live Chromium browser view via noVNC on port `6080`. |
 
 > **Direct Python invocation** (works from any folder if needed):
@@ -82,6 +83,7 @@ application/
 ├── status.ps1 / .bat / .sh        # Status & quota check wrappers
 ├── stop.ps1 / .bat / .sh          # Clean stop & session report wrappers
 ├── dashboard.ps1 / .bat / .sh     # Web & mobile dashboard launchers
+├── update.ps1 / .bat / .sh        # Safe snapshot + git pull --ff-only + pip updater
 │
 ├── Dockerfile                     # Linux + Chromium + Xvfb + noVNC container image
 ├── docker-compose.yml             # One-command cloud/mobile deployment (ports 8765 & 6080)
@@ -98,6 +100,7 @@ application/
 │   └── <company_role>/            # Contains tailored_resume.pdf, cover.pdf, & prep_brief.md
 ├── logs/                          # [Git-ignored] Runtime logs, interview_tracker.json,
 │                                  # outreach_queue.json, followup_drafts.json, & last_session_report.md
+├── backups/                       # [Git-ignored] Pre-update snapshots from .\update / ./update.sh
 └── profiles/<user>/               # [Git-ignored] Isolated multi-user workspaces (--user <name>)
 ```
 
@@ -106,7 +109,9 @@ application/
 ## Any-Profession & Conversion Highlights
 
 - **Universal Resume Parsing**: Automatically detects industry domain (`IT`, `Healthcare`, `Finance & Accounting`, `Human Resources`, `Sales & Marketing`, `Engineering`, `Operations`, etc.), skills, certifications, experience, and notable projects from your `resume.pdf` or `/profile` web editor.
-- **Role Variants & Tailoring**: Preserves your resume's font styling and verified achievements while tailoring keyword emphasis into `applications/<company_role>/tailored_resume.pdf` and `cover.pdf` (no fabrication).
+- **Role Variants & Pre-Submit ATS Optimizer**: Preserves your resume's font styling and verified achievements while checking ATS keyword overlap (`ats_score_before` -> `ats_score_after`), injecting matching verified profile skills/certifications/aliases truthfully into `CORE SKILLS & COMPETENCIES`, and building `applications/<company_role>/tailored_resume.pdf` and `cover.pdf`.
+- **Conversion Analytics (`/analytics`) & Exclusion Guard (`exclusions`)**: Tracks Response, Assessment, and Interview rates by portal, base resume variant, role/keyword, hour-of-day, and ATS score cohorts. Blocks unwanted agencies, keywords, or recently applied companies (`SKIPPED_EXCLUDED`) before spending daily submit quota.
+- **Interactive Interview Drill (`/prep`), Deadline Guard & `.ics` Export**: Parses interview dates/links and assessment deadlines from Gmail, triggers `<24h` / `<1h` reminders, exports standard `.ics` calendar invites (`/api/interview/ics`), and provides an 8-10 question JD-grounded practice drill (`Needs Practice` / `Ready`) in `prep_brief.md` and `/prep`.
 - **Daily Safe Caps & 60-Day Dedup**: Enforces configurable daily limits (`linkedin: 35`, `naukri: 50`, `indeed: 40`, `corporate: 100`) and prevents duplicate submissions across portals with normalized `(company, role)` locking.
 - **Interview Alerts & Outreach**: Monitors assessment invitations and interview emails, builds 1-page `prep_brief.md` sheets, and drafts <=295-character LinkedIn connection notes and cold emails ready for one-click copy in the dashboard.
 

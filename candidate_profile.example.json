@@ -145,6 +145,11 @@
     ],
     "company_career_pages": []
   },
+  "exclusions": {
+    "blocked_companies": [],
+    "blocked_keywords": [],
+    "company_cooldown_days": 30
+  },
   "preferences": {
     "min_match_score": 70,
     "min_acceptable_ctc_lpa": 6.5,

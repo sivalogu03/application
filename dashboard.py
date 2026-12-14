@@ -68,6 +68,9 @@ TEMPLATE_EXPORT_ALLOWLIST = (
     "dashboard.ps1",
     "dashboard.bat",
     "dashboard.sh",
+    "update.ps1",
+    "update.bat",
+    "update.sh",
     "Dockerfile",
     "docker-compose.yml",
     "docker-entrypoint.sh",
@@ -332,6 +335,36 @@ def save_profile_from_editor(
             sc["company_career_pages"] = clean_pages
         prof["search_config"] = sc
 
+        if "exclusions" in payload and isinstance(payload["exclusions"], dict):
+            ex_in = payload["exclusions"]
+            try:
+                cooldown_val = max(0, int(ex_in.get("company_cooldown_days", 30) or 0))
+            except (TypeError, ValueError):
+                cooldown_val = 30
+            prof["exclusions"] = {
+                "blocked_companies": _csv_list(ex_in.get("blocked_companies")),
+                "blocked_keywords": _csv_list(ex_in.get("blocked_keywords")),
+                "company_cooldown_days": cooldown_val,
+            }
+        elif any(k in payload for k in ("blocked_companies", "blocked_keywords", "company_cooldown_days")):
+            old_ex = dict(prof.get("exclusions") or {})
+            try:
+                cooldown_val = max(
+                    0,
+                    int(payload.get("company_cooldown_days", old_ex.get("company_cooldown_days", 30)) or 0),
+                )
+            except (TypeError, ValueError):
+                cooldown_val = 30
+            prof["exclusions"] = {
+                "blocked_companies": _csv_list(payload.get("blocked_companies"))
+                if "blocked_companies" in payload
+                else list(old_ex.get("blocked_companies") or []),
+                "blocked_keywords": _csv_list(payload.get("blocked_keywords"))
+                if "blocked_keywords" in payload
+                else list(old_ex.get("blocked_keywords") or []),
+                "company_cooldown_days": cooldown_val,
+            }
+
         chrome_cfg = dict(prof.get("chrome_profile") or {})
         chrome_cfg["display_name"] = str(payload.get("chrome_display_name") or chrome_cfg.get("display_name") or name).strip()
         chrome_cfg["email"] = str(payload.get("chrome_email") or chrome_cfg.get("email") or email).strip()
@@ -349,6 +382,162 @@ def save_profile_from_editor(
         config.logs_dir.mkdir(parents=True, exist_ok=True)
         config.applications_dir.mkdir(parents=True, exist_ok=True)
         return {"ok": True, "profile_path": str(config.profile_path), "profile": prof}
+
+
+def compute_conversion_analytics(
+    applied_data: dict[str, Any],
+    profile: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Compute response rate, assessment rate, and interview conversion rate broken down by
+    portal, base resume variant, target role/keyword, hour-of-day, and ATS score cohorts.
+    """
+    apps = list(applied_data.get("applications", []) or [])
+    submitted_statuses = {"APPLIED", "SUBMITTED", "AUTO_SUBMITTED", "AUTO_SUBMITTED_PORTAL_DIRECT"}
+    progressed_stages = {"Assessment", "HR Call", "Tech Round", "Offer"}
+    interview_stages = {"HR Call", "Tech Round", "Offer"}
+    responded_stages = progressed_stages | {"Rejected"}
+
+    def _new_bucket() -> dict[str, Any]:
+        return {
+            "total": 0,
+            "responded": 0,
+            "assessments": 0,
+            "interviews": 0,
+            "offers": 0,
+            "rejected": 0,
+        }
+
+    def _finalize_buckets(raw_map: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for label, b in raw_map.items():
+            tot = max(1, b["total"])
+            rows.append(
+                {
+                    "label": label,
+                    "total": b["total"],
+                    "responded": b["responded"],
+                    "assessments": b["assessments"],
+                    "interviews": b["interviews"],
+                    "offers": b["offers"],
+                    "rejected": b["rejected"],
+                    "response_rate": round(100.0 * b["responded"] / tot, 1) if b["total"] else 0.0,
+                    "assessment_rate": round(100.0 * b["assessments"] / tot, 1) if b["total"] else 0.0,
+                    "interview_rate": round(100.0 * b["interviews"] / tot, 1) if b["total"] else 0.0,
+                }
+            )
+        rows.sort(key=lambda r: (-r["total"], r["label"]))
+        return rows
+
+    by_portal: dict[str, dict[str, Any]] = {p: _new_bucket() for p in ("linkedin", "naukri", "indeed", "corporate")}
+    by_resume: dict[str, dict[str, Any]] = {}
+    by_role: dict[str, dict[str, Any]] = {}
+    by_hour: dict[str, dict[str, Any]] = {}
+    overall = _new_bucket()
+
+    shortlisted_scores: list[float] = []
+    unreturned_scores: list[float] = []
+    ats_before_vals: list[float] = []
+    ats_after_vals: list[float] = []
+    target_roles = [str(r).strip() for r in (profile.get("target_roles") or []) if str(r).strip()]
+
+    for rec in apps:
+        st = str(rec.get("status") or "").upper()
+        stage = str(rec.get("pipeline_stage") or "").strip()
+        if st not in submitted_statuses and stage not in PIPELINE_STAGES:
+            continue
+
+        ta = rec.get("tab_automation") or {}
+        portal = autopilot._canonical_cap_platform(str(rec.get("source") or ""), str(ta.get("ats_platform") or ""))
+        if portal not in by_portal:
+            by_portal[portal] = _new_bucket()
+
+        base_raw = str(rec.get("base_resume_pdf") or rec.get("resume_pdf") or "resume.pdf").strip()
+        resume_variant = Path(base_raw).name if base_raw else "resume.pdf"
+        if resume_variant == "tailored_resume.pdf":
+            resume_variant = "resume.pdf"
+        by_resume.setdefault(resume_variant, _new_bucket())
+
+        title = str(rec.get("title") or "").strip()
+        kws = [str(k).strip() for k in (rec.get("ats_tailored_keywords") or []) if str(k).strip()]
+        role_bucket = next((tr for tr in target_roles if tr.lower() in title.lower()), "")
+        if not role_bucket:
+            role_bucket = kws[0] if kws else (title[:36] or "General")
+        by_role.setdefault(role_bucket, _new_bucket())
+
+        dt = autopilot.parse_iso_datetime(str(rec.get("applied_at") or ""))
+        hour_bucket = f"{dt.hour:02d}:00" if dt is not None else "Unknown"
+        by_hour.setdefault(hour_bucket, _new_bucket())
+
+        is_responded = stage in responded_stages
+        is_assessment = stage == "Assessment"
+        is_interview = stage in interview_stages
+        is_offer = stage == "Offer"
+        is_rejected = stage == "Rejected"
+
+        for b in (overall, by_portal[portal], by_resume[resume_variant], by_role[role_bucket], by_hour[hour_bucket]):
+            b["total"] += 1
+            if is_responded:
+                b["responded"] += 1
+            if is_assessment:
+                b["assessments"] += 1
+            if is_interview:
+                b["interviews"] += 1
+            if is_offer:
+                b["offers"] += 1
+            if is_rejected:
+                b["rejected"] += 1
+
+        try:
+            score_val = float(rec.get("ats_score_after") if rec.get("ats_score_after") is not None else rec.get("match_score", 0) or 0)
+        except (TypeError, ValueError):
+            score_val = 0.0
+        if stage in progressed_stages:
+            shortlisted_scores.append(score_val)
+        elif not is_rejected:
+            unreturned_scores.append(score_val)
+
+        if rec.get("ats_score_before") is not None:
+            try:
+                ats_before_vals.append(float(rec["ats_score_before"]))
+            except (TypeError, ValueError):
+                pass
+        if rec.get("ats_score_after") is not None:
+            try:
+                ats_after_vals.append(float(rec["ats_score_after"]))
+            except (TypeError, ValueError):
+                pass
+
+    hour_rows = _finalize_buckets(by_hour)
+    hour_rows.sort(key=lambda r: (r["label"] == "Unknown", r["label"]))
+
+    tot = overall["total"]
+    overall_summary = {
+        "total_applied": tot,
+        "responded": overall["responded"],
+        "assessments": overall["assessments"],
+        "interviews": overall["interviews"],
+        "offers": overall["offers"],
+        "rejected": overall["rejected"],
+        "response_rate": round(100.0 * overall["responded"] / tot, 1) if tot else 0.0,
+        "assessment_rate": round(100.0 * overall["assessments"] / tot, 1) if tot else 0.0,
+        "interview_rate": round(100.0 * overall["interviews"] / tot, 1) if tot else 0.0,
+    }
+    return {
+        "overall": overall_summary,
+        "by_portal": _finalize_buckets(by_portal),
+        "by_resume_variant": _finalize_buckets(by_resume),
+        "by_role_keyword": _finalize_buckets(by_role)[:20],
+        "by_hour": hour_rows,
+        "ats_comparison": {
+            "shortlisted_count": len(shortlisted_scores),
+            "shortlisted_avg_score": round(sum(shortlisted_scores) / len(shortlisted_scores), 1) if shortlisted_scores else 0.0,
+            "unreturned_count": len(unreturned_scores),
+            "unreturned_avg_score": round(sum(unreturned_scores) / len(unreturned_scores), 1) if unreturned_scores else 0.0,
+            "avg_ats_before": round(sum(ats_before_vals) / len(ats_before_vals), 1) if ats_before_vals else None,
+            "avg_ats_after": round(sum(ats_after_vals) / len(ats_after_vals), 1) if ats_after_vals else None,
+        },
+    }
 
 
 def load_dashboard_state(config: autopilot.AutopilotConfig) -> dict[str, Any]:
@@ -410,6 +599,9 @@ def load_dashboard_state(config: autopilot.AutopilotConfig) -> dict[str, Any]:
                 "url": str(rec.get("url") or ""),
                 "tracking_url": str(rec.get("tracking_url") or rec.get("url") or ""),
                 "match_score": rec.get("match_score", 0),
+                "ats_score_before": rec.get("ats_score_before"),
+                "ats_score_after": rec.get("ats_score_after"),
+                "base_resume_variant": Path(str(rec.get("base_resume_pdf") or rec.get("resume_pdf") or "resume.pdf")).name,
                 "status": status,
                 "pipeline_stage": stage,
                 "crm_notes": str(rec.get("crm_notes") or ""),
@@ -435,6 +627,13 @@ def load_dashboard_state(config: autopilot.AutopilotConfig) -> dict[str, Any]:
         alerts_out.append(al_copy)
 
     chrome_cfg = profile.get("chrome_profile", {}) or {}
+    excl_cfg = profile.get("exclusions", {}) or {}
+    exclusions_clean = {
+        "blocked_companies": [str(x).strip() for x in (excl_cfg.get("blocked_companies") or []) if str(x).strip()],
+        "blocked_keywords": [str(x).strip() for x in (excl_cfg.get("blocked_keywords") or []) if str(x).strip()],
+        "company_cooldown_days": int(excl_cfg.get("company_cooldown_days", 30) or 0),
+    }
+    analytics = compute_conversion_analytics(applied_data, profile)
     chrome_label = (
         str(cdp_info.get("source_profile_directory") or "")
         or str(chrome_cfg.get("email") or chrome_cfg.get("display_name") or "Not configured")
@@ -453,6 +652,8 @@ def load_dashboard_state(config: autopilot.AutopilotConfig) -> dict[str, Any]:
         "human_gate": human_gate,
         "summary_counts": summary_counts,
         "daily_quota": daily_quota,
+        "analytics": analytics,
+        "exclusions": exclusions_clean,
         "last_cycle": metrics,
         "naukri_bump": naukri_bump,
         "alerts": list(reversed(alerts_out)),
@@ -484,6 +685,7 @@ def load_dashboard_state(config: autopilot.AutopilotConfig) -> dict[str, Any]:
             "min_acceptable_ctc_lpa": (profile.get("preferences") or {}).get("min_acceptable_ctc_lpa", 0),
             "min_experience_filter_years": (profile.get("preferences") or {}).get("min_experience_filter_years", 0),
             "daily_submit_caps": (profile.get("preferences") or {}).get("daily_submit_caps", autopilot.DEFAULT_DAILY_SUBMIT_CAPS),
+            "exclusions": exclusions_clean,
             "search_keywords": (profile.get("search_config") or {}).get("keywords", []),
             "company_career_pages": (profile.get("search_config") or {}).get("company_career_pages", []),
             "chrome_display_name": chrome_cfg.get("display_name", ""),
@@ -535,6 +737,157 @@ def update_pipeline_entry(
         data["updated_at"] = matched_rec["crm_updated_at"]
         autopilot.save_json(config.applied_jobs_path, data)
         return {"ok": True, "pipeline_stage": stage, "crm_notes": notes, "job_id": matched_rec.get("job_id", "")}
+
+
+def block_company_in_profile(
+    config: autopilot.AutopilotConfig,
+    lock: threading.Lock,
+    company_name: str,
+) -> dict[str, Any]:
+    """Append company_name to exclusions.blocked_companies inside candidate_profile.json safely."""
+    comp = str(company_name or "").strip()
+    if not comp:
+        raise ValueError("company is required")
+    with lock:
+        prof = (
+            autopilot.load_json(config.profile_path)
+            if config.profile_path.exists()
+            else autopilot._build_fresh_profile_template(config.base_dir)
+        )
+        excl = dict(prof.get("exclusions") or {})
+        blocked = [str(c).strip() for c in (excl.get("blocked_companies") or []) if str(c).strip()]
+        if comp.lower() not in {b.lower() for b in blocked}:
+            blocked.append(comp)
+        excl["blocked_companies"] = blocked
+        excl.setdefault("blocked_keywords", [])
+        excl.setdefault("company_cooldown_days", 30)
+        prof["exclusions"] = excl
+        autopilot.save_json(config.profile_path, prof)
+        return {"ok": True, "company": comp, "blocked_companies": blocked}
+
+
+def load_prep_drill_payload(
+    config: autopilot.AutopilotConfig,
+    job_id: str = "",
+    alert_id: str = "",
+) -> dict[str, Any]:
+    """
+    Build JD-grounded 8-10 interview practice Q&As merged with saved local self-ratings
+    from logs/prep_practice_state.json for the selected application or interview alert.
+    """
+    profile = autopilot.load_json(config.profile_path) if config.profile_path.exists() else {}
+    applied_data = (
+        autopilot.load_json(config.applied_jobs_path)
+        if config.applied_jobs_path.exists()
+        else {"applications": []}
+    )
+    apps = list(applied_data.get("applications", []) or [])
+    tracker = autopilot.load_json(config.interview_tracker_path) if config.interview_tracker_path.exists() else {}
+    alerts = list(tracker.get("alerts", []) or [])
+    practice_state = (
+        autopilot.load_json(config.prep_practice_state_path)
+        if config.prep_practice_state_path.exists()
+        else {"ratings": {}}
+    )
+    ratings_map: dict[str, Any] = dict(practice_state.get("ratings", {}) or {})
+
+    matched_alert = next((a for a in alerts if alert_id and str(a.get("id", "")) == alert_id), None)
+    matched_rec = next((r for r in reversed(apps) if job_id and str(r.get("job_id", "")) == job_id), None)
+    if matched_alert and matched_rec is None:
+        comp_low = str(matched_alert.get("company") or "").lower()
+        matched_rec = next((r for r in reversed(apps) if comp_low and comp_low in str(r.get("company", "")).lower()), None)
+    if matched_alert is None and matched_rec is None:
+        if alerts:
+            matched_alert = alerts[-1]
+        elif apps:
+            matched_rec = apps[-1]
+
+    context = dict(matched_rec or {})
+    if not context and matched_alert:
+        context = {"company": matched_alert.get("company", ""), "title": matched_alert.get("role", "")}
+    alert_info = dict(matched_alert or {})
+    if not alert_info and context:
+        alert_info = {"company": context.get("company", "Target Company"), "role": context.get("title", profile.get("headline", "Role"))}
+
+    brief_key = str(
+        (matched_alert or {}).get("id")
+        or (matched_rec or {}).get("job_id")
+        or f"{alert_info.get('company', 'general')}_{alert_info.get('role', 'role')}"
+    )
+    questions = autopilot.build_interview_drill_questions(profile, context, alert_info)
+    saved_for_brief = ratings_map.get(brief_key) or {}
+    for q in questions:
+        entry = saved_for_brief.get(q["id"])
+        q["rating"] = (entry.get("rating") if isinstance(entry, dict) else entry) or "Needs Practice"
+        if q["rating"] not in {"Needs Practice", "Ready"}:
+            q["rating"] = "Needs Practice"
+
+    brief_path_str = str((matched_alert or {}).get("prep_brief_md") or (matched_rec or {}).get("prep_brief_md") or "")
+    brief_md = ""
+    if brief_path_str:
+        bp = Path(brief_path_str)
+        if not bp.is_absolute():
+            bp = config.workspace_dir / bp
+        if bp.is_file():
+            brief_md = bp.read_text(encoding="utf-8", errors="replace")
+
+    targets: list[dict[str, str]] = []
+    seen_t: set[str] = set()
+    for a in reversed(alerts):
+        k = f"alert:{a.get('id', '')}"
+        if k not in seen_t:
+            seen_t.add(k)
+            targets.append({"kind": "alert", "id": str(a.get("id", "")), "label": f"[Alert] {a.get('company', '')} — {a.get('role', '')}"})
+    for r in reversed(apps[-50:]):
+        jid = str(r.get("job_id", ""))
+        k = f"job:{jid}"
+        if jid and k not in seen_t:
+            seen_t.add(k)
+            targets.append({"kind": "job", "id": jid, "label": f"{r.get('company', '')} — {r.get('title', '')}"})
+
+    ready_count = sum(1 for q in questions if q["rating"] == "Ready")
+    return {
+        "brief_key": brief_key,
+        "company": str(alert_info.get("company") or context.get("company") or "General Prep"),
+        "role": str(alert_info.get("role") or context.get("title") or profile.get("headline") or "Target Role"),
+        "alert": matched_alert,
+        "questions": questions,
+        "ready_count": ready_count,
+        "total_count": len(questions),
+        "prep_brief_md": brief_md,
+        "targets": targets,
+    }
+
+
+def save_prep_rating(
+    config: autopilot.AutopilotConfig,
+    lock: threading.Lock,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist 'Needs Practice' / 'Ready' toggle locally inside logs/prep_practice_state.json."""
+    brief_key = str(payload.get("brief_key") or "").strip()
+    question_id = str(payload.get("question_id") or "").strip()
+    rating = str(payload.get("rating") or "").strip()
+    if rating not in {"Needs Practice", "Ready"}:
+        raise ValueError("rating must be 'Needs Practice' or 'Ready'")
+    if not brief_key or not question_id:
+        raise ValueError("brief_key and question_id are required")
+
+    with lock:
+        state = (
+            autopilot.load_json(config.prep_practice_state_path)
+            if config.prep_practice_state_path.exists()
+            else {"ratings": {}}
+        )
+        ratings = dict(state.get("ratings") or {})
+        brief_map = dict(ratings.get(brief_key) or {})
+        now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+        brief_map[question_id] = {"rating": rating, "updated_at": now_iso}
+        ratings[brief_key] = brief_map
+        state["ratings"] = ratings
+        state["updated_at"] = now_iso
+        autopilot.save_json(config.prep_practice_state_path, state)
+        return {"ok": True, "brief_key": brief_key, "question_id": question_id, "rating": rating}
 
 
 _SHARED_CSS = """
@@ -658,6 +1011,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="sub" id="ws-meta">Loading workspace...</div>
     <nav class="top-nav">
       <a href="/" class="active">Dashboard &amp; CRM</a>
+      <a href="/analytics">Analytics</a>
+      <a href="/prep">Interview Prep</a>
       <a href="/profile">Profile &amp; Resume</a>
       <a href="/export-template">Template ZIP</a>
     </nav>
@@ -674,6 +1029,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 <main>
   <section id="human-gate-banner" class="gate-banner hidden"></section>
   <section class="grid-4" id="quota-cards"></section>
+  <section class="grid-4" id="telemetry-cards"></section>
 
   <section class="card" id="alerts-card">
     <h2>Interview &amp; Assessment Alerts</h2>
@@ -800,15 +1156,44 @@ function renderQuotas() {
   cards.unshift(`<div class="card"><h2>Applications Overview</h2><div class="metric">${sc.submitted || 0} Submitted</div><div class="sub">Total ${sc.total || 0} | Pending ${sc.pending || 0} | Skipped ${sc.skipped || 0}</div></div>`);
   box.innerHTML = cards.join('');
 }
+function renderTelemetrySummary() {
+  const box = document.getElementById('telemetry-cards');
+  const an = STATE.analytics || {};
+  const ov = an.overall || {};
+  const cmp = an.ats_comparison || {};
+  const topPortal = (an.by_portal || [])[0] || {};
+  const topVar = (an.by_resume_variant || [])[0] || {};
+  box.innerHTML = [
+    `<div class="card"><h2>Response Rate</h2><div class="metric">${ov.response_rate || 0}%</div><div class="sub">${ov.responded || 0} responded of ${ov.total_applied || 0} applied (<a href="/analytics">Full Analytics</a>)</div></div>`,
+    `<div class="card"><h2>Assessment &amp; Interviews</h2><div class="metric">${ov.assessment_rate || 0}% / ${ov.interview_rate || 0}%</div><div class="sub">${ov.assessments || 0} assessments · ${ov.interviews || 0} interviews · ${ov.offers || 0} offers</div></div>`,
+    `<div class="card"><h2>ATS Score vs Outcome</h2><div class="metric">${cmp.shortlisted_avg_score || 0}% vs ${cmp.unreturned_avg_score || 0}%</div><div class="sub">Shortlisted (${cmp.shortlisted_count || 0}) vs Unreturned (${cmp.unreturned_count || 0})</div></div>`,
+    `<div class="card"><h2>Top Portal &amp; Variant</h2><div class="metric">${esc(topPortal.label || 'linkedin')} (${topPortal.total || 0})</div><div class="sub">Variant: ${esc(topVar.label || 'resume.pdf')} (${topVar.total || 0})</div></div>`
+  ].join('');
+}
 function renderAlerts() {
   const box = document.getElementById('alerts-list');
   const alerts = STATE.alerts || [];
   if (!alerts.length) { box.innerHTML = '<div class="sub">No assessment links or interview invites detected yet.</div>'; return; }
   box.innerHTML = alerts.slice(0, 12).map(a => {
-    const linkBtn = a.link ? `<a href="${esc(a.link)}" target="_blank"><button class="mini">Open Link</button></a>` : '';
-    const briefBtn = a.prep_brief_rel ? `<a href="/artifact?path=${encodeURIComponent(a.prep_brief_rel)}" target="_blank"><button class="mini primary">Prep Brief</button></a>` : '';
-    return `<div class="alert-item"><div><span class="pill warn">${esc(a.category)} (${esc(a.platform)})</span> <strong>${esc(a.company)}</strong> — ${esc(a.role)}<div class="sub">${esc(a.subject)} | ${esc(a.detected_at)}</div></div><div class="btn-row">${linkBtn}${briefBtn}</div></div>`;
+    const linkTarget = a.meeting_url || a.link;
+    const linkBtn = linkTarget ? `<a href="${esc(linkTarget)}" target="_blank"><button class="mini">Open Link</button></a>` : '';
+    const briefBtn = a.prep_brief_rel ? `<a href="/artifact?path=${encodeURIComponent(a.prep_brief_rel)}" target="_blank"><button class="mini">Prep Brief</button></a>` : '';
+    const drillBtn = `<a href="/prep?alert_id=${encodeURIComponent(a.id || '')}"><button class="mini primary">Prep Drill</button></a>`;
+    const icsBtn = `<a href="/api/interview/ics?id=${encodeURIComponent(a.id || '')}"><button class="mini">Download .ics</button></a>`;
+    const whenTxt = a.scheduled_at ? ` | Interview: ${esc(a.scheduled_at)}` : (a.deadline_at ? ` | Deadline: ${esc(a.deadline_at)}` : '');
+    return `<div class="alert-item"><div><span class="pill warn">${esc(a.category)} (${esc(a.platform)})</span> <strong>${esc(a.company)}</strong> — ${esc(a.role)}<div class="sub">${esc(a.subject)}${whenTxt} | Detected: ${esc(a.detected_at)}</div></div><div class="btn-row">${linkBtn}${drillBtn}${icsBtn}${briefBtn}</div></div>`;
   }).join('');
+}
+async function blockCompany(idx) {
+  const rec = (STATE.applications || []).find(a => a.index === idx);
+  if (!rec || !rec.company) return;
+  const resp = await fetch('/api/exclusions/block-company', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ company: rec.company })
+  });
+  const data = await resp.json();
+  if (data.ok) showToast('Blocked future jobs from ' + rec.company);
+  else showToast('Block failed: ' + (data.error || resp.status));
 }
 function renderCrm() {
   const q = (document.getElementById('search-box').value || '').toLowerCase();
@@ -820,17 +1205,21 @@ function renderCrm() {
     const docs = [
       r.resume_rel ? `<a href="/artifact?path=${encodeURIComponent(r.resume_rel)}" target="_blank">Resume</a>` : '',
       r.cover_rel ? `<a href="/artifact?path=${encodeURIComponent(r.cover_rel)}" target="_blank">Cover</a>` : '',
-      r.prep_brief_rel ? `<a href="/artifact?path=${encodeURIComponent(r.prep_brief_rel)}" target="_blank">Prep Brief</a>` : ''
+      r.prep_brief_rel ? `<a href="/artifact?path=${encodeURIComponent(r.prep_brief_rel)}" target="_blank">Prep Brief</a>` : '',
+      r.job_id ? `<a href="/prep?job_id=${encodeURIComponent(r.job_id)}">Prep Drill</a>` : ''
     ].filter(Boolean).join(' · ') || '<span class="sub">—</span>';
+    const atsBadge = (r.ats_score_before != null && r.ats_score_after != null)
+      ? `<div class="sub">ATS ${esc(r.ats_score_before)}% -&gt; ${esc(r.ats_score_after)}%</div>` : '';
     const opts = stages.map(s => `<option value="${esc(s)}" ${r.pipeline_stage === s ? 'selected' : ''}>${esc(s || '(Select)')}</option>`).join('');
     return `<tr>
       <td data-label="Company & Role"><a href="${esc(r.tracking_url)}" target="_blank"><strong>${esc(r.company)}</strong></a><div>${esc(r.title)}</div><div class="sub">${esc(r.applied_at)}</div></td>
       <td data-label="Portal / City"><div>${esc(r.source)}</div><div class="sub">${esc(r.location)}</div></td>
-      <td data-label="Score / Status"><div>${esc(r.match_score)}%</div><div class="sub">${esc(r.status)}</div></td>
+      <td data-label="Score / Status"><div>${esc(r.match_score)}%</div>${atsBadge}<div class="sub">${esc(r.status)}</div></td>
       <td data-label="Documents">${docs}</td>
       <td data-label="Outreach Copy"><div class="btn-row">
         ${r.linkedin_note ? `<button class="mini" onclick="copyById('li', ${r.index})">Copy LinkedIn Note</button>` : ''}
         ${r.cold_email_body ? `<button class="mini" onclick="copyById('em', ${r.index})">Copy Cold Email</button>` : ''}
+        <button class="mini stop" onclick="blockCompany(${r.index})">Block Company</button>
       </div></td>
       <td data-label="Pipeline Stage & Notes"><div class="controls" style="margin:0; gap:6px">
         <select id="stg-${r.index}">${opts}</select>
@@ -895,7 +1284,7 @@ async function loadState() {
   filterSel.innerHTML = '<option value="">All Stages</option>' + (STATE.stages || []).map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join('');
   filterSel.value = curVal;
 
-  renderHumanGateBanner(); renderQuotas(); renderAlerts(); renderCrm(); renderOutreach(); renderFollowups();
+  renderHumanGateBanner(); renderQuotas(); renderTelemetrySummary(); renderAlerts(); renderCrm(); renderOutreach(); renderFollowups();
 }
 loadState();
 setInterval(loadState, 15000);
@@ -919,6 +1308,8 @@ _PROFILE_EDITOR_HTML = """<!DOCTYPE html>
     <div class="sub" id="ws-meta">Configure settings from desktop or mobile without editing JSON.</div>
     <nav class="top-nav">
       <a href="/">Dashboard &amp; CRM</a>
+      <a href="/analytics">Analytics</a>
+      <a href="/prep">Interview Prep</a>
       <a href="/profile" class="active">Profile &amp; Resume</a>
       <a href="/export-template">Template ZIP</a>
     </nav>
@@ -990,7 +1381,16 @@ _PROFILE_EDITOR_HTML = """<!DOCTYPE html>
   </section>
 
   <section class="card">
-    <h2>5. Direct Company Career Portals (Optional — Leave Empty to Scan Job Boards Only)</h2>
+    <h2>5. Company, Agency &amp; Keyword Exclusions</h2>
+    <div class="grid-3" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px;">
+      <label class="field">Blocked Companies / Staffing Agencies (comma-separated)<input id="f-excl-companies" type="text" placeholder="e.g. Example Agency, Recruiting Co" /></label>
+      <label class="field">Blocked Title / JD Keywords (comma-separated)<input id="f-excl-keywords" type="text" placeholder="e.g. unpaid, internship, night shift" /></label>
+      <label class="field">Same-Company Cooldown Days (0 = disabled)<input id="f-excl-cooldown" type="number" min="0" max="365" /></label>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>6. Direct Company Career Portals (Optional — Leave Empty to Scan Job Boards Only)</h2>
     <div id="portals-table"></div>
     <div class="controls" style="margin-top:10px"><button onclick="addPortalRow()">+ Add Company Portal</button><button class="primary" onclick="saveProfile()">Save candidate_profile.json</button></div>
   </section>
@@ -1083,6 +1483,11 @@ async function saveProfile() {
       indeed: document.getElementById('f-cap-in').value,
       corporate: document.getElementById('f-cap-corp').value,
     },
+    exclusions: {
+      blocked_companies: document.getElementById('f-excl-companies').value,
+      blocked_keywords: document.getElementById('f-excl-keywords').value,
+      company_cooldown_days: document.getElementById('f-excl-cooldown').value,
+    },
     company_career_pages: PORTALS,
   };
   const resp = await fetch('/api/profile/save', {
@@ -1123,6 +1528,10 @@ async function initEditor() {
   document.getElementById('f-cap-nk').value = caps.naukri ?? 50;
   document.getElementById('f-cap-in').value = caps.indeed ?? 40;
   document.getElementById('f-cap-corp').value = caps.corporate ?? 100;
+  const ex = p.exclusions || {};
+  document.getElementById('f-excl-companies').value = (ex.blocked_companies || []).join(', ');
+  document.getElementById('f-excl-keywords').value = (ex.blocked_keywords || []).join(', ');
+  document.getElementById('f-excl-cooldown').value = ex.company_cooldown_days ?? 30;
   document.getElementById('f-chrome-name').value = p.chrome_display_name || '';
   document.getElementById('f-chrome-email').value = p.chrome_email || '';
   CHROME_LIST = st.chrome_profiles || [];
@@ -1132,6 +1541,210 @@ async function initEditor() {
   renderPortals();
 }
 initEditor();
+</script>
+</body>
+</html>
+"""
+
+_ANALYTICS_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Conversion Analytics &amp; A/B Telemetry — Job Pilot</title>
+<style>""" + _SHARED_CSS + """</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Conversion Analytics &amp; A/B Variant Telemetry</h1>
+    <div class="sub" id="ws-meta">Loading analytics...</div>
+    <nav class="top-nav">
+      <a href="/">Dashboard &amp; CRM</a>
+      <a href="/analytics" class="active">Analytics</a>
+      <a href="/prep">Interview Prep</a>
+      <a href="/profile">Profile &amp; Resume</a>
+      <a href="/export-template">Template ZIP</a>
+    </nav>
+  </div>
+  <div class="controls" style="margin:0">
+    <button onclick="loadAnalytics()">Refresh</button>
+  </div>
+</header>
+<main>
+  <section class="grid-4" id="ov-cards"></section>
+  <section class="grid-2">
+    <div class="card"><h2>By Portal (LinkedIn / Naukri / Indeed / Corporate)</h2><div style="overflow-x:auto" id="tbl-portal"></div></div>
+    <div class="card"><h2>By Base Resume Variant</h2><div style="overflow-x:auto" id="tbl-variant"></div></div>
+  </section>
+  <section class="grid-2">
+    <div class="card"><h2>By Target Role / Primary Keyword</h2><div style="overflow-x:auto" id="tbl-role"></div></div>
+    <div class="card"><h2>By Application Hour-of-Day</h2><div style="overflow-x:auto" id="tbl-hour"></div></div>
+  </section>
+</main>
+<div class="mobile-dock">
+  <a href="/"><button type="button">CRM</button></a>
+  <a href="/prep"><button type="button">Prep</button></a>
+  <a href="/profile"><button type="button">Profile</button></a>
+  <button onclick="loadAnalytics()">Refresh</button>
+</div>
+<script>
+function esc(v) { return String(v || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function renderTable(id, rows, colLabel) {
+  const el = document.getElementById(id);
+  if (!rows || !rows.length) { el.innerHTML = '<div class="sub">No application data yet.</div>'; return; }
+  el.innerHTML = '<table class="crm-table"><thead><tr><th>' + esc(colLabel) + '</th><th>Applied</th><th>Responded</th><th>Assessments</th><th>Interviews</th></tr></thead><tbody>' +
+    rows.map(r => `<tr>
+      <td data-label="${esc(colLabel)}"><strong>${esc(r.label)}</strong></td>
+      <td data-label="Applied">${r.total}</td>
+      <td data-label="Responded">${r.responded} (${r.response_rate}%)</td>
+      <td data-label="Assessments">${r.assessments} (${r.assessment_rate}%)</td>
+      <td data-label="Interviews">${r.interviews} (${r.interview_rate}%)</td>
+    </tr>`).join('') + '</tbody></table>';
+}
+async function loadAnalytics() {
+  const resp = await fetch('/api/analytics');
+  if (resp.status === 401) { window.location.href = '/login'; return; }
+  const data = await resp.json();
+  const an = data.analytics || {};
+  const ov = an.overall || {};
+  const cmp = an.ats_comparison || {};
+  document.getElementById('ws-meta').textContent = `Workspace: ${data.user_name} · ${data.candidate_name}`;
+  document.getElementById('ov-cards').innerHTML = [
+    `<div class="card"><h2>Total Tracked Applied</h2><div class="metric">${ov.total_applied || 0}</div><div class="sub">Responded: ${ov.responded || 0} · Offers: ${ov.offers || 0}</div></div>`,
+    `<div class="card"><h2>Response / Assessment Rate</h2><div class="metric">${ov.response_rate || 0}% / ${ov.assessment_rate || 0}%</div><div class="sub">Rejected: ${ov.rejected || 0}</div></div>`,
+    `<div class="card"><h2>Interview Conversion</h2><div class="metric">${ov.interview_rate || 0}%</div><div class="sub">${ov.interviews || 0} HR / Tech / Offer stages</div></div>`,
+    `<div class="card"><h2>ATS Score Comparison</h2><div class="metric">${cmp.shortlisted_avg_score || 0}% vs ${cmp.unreturned_avg_score || 0}%</div><div class="sub">Shortlisted (${cmp.shortlisted_count || 0}) vs Unreturned (${cmp.unreturned_count || 0})${cmp.avg_ats_after != null ? ` · Optimized avg: ${cmp.avg_ats_before}% -&gt; ${cmp.avg_ats_after}%` : ''}</div></div>`
+  ].join('');
+  renderTable('tbl-portal', an.by_portal, 'Portal');
+  renderTable('tbl-variant', an.by_resume_variant, 'Resume Variant');
+  renderTable('tbl-role', an.by_role_keyword, 'Role / Keyword');
+  renderTable('tbl-hour', an.by_hour, 'Hour');
+}
+loadAnalytics();
+</script>
+</body>
+</html>
+"""
+
+_PREP_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Interactive Interview Drill — Job Pilot</title>
+<style>""" + _SHARED_CSS + """
+  .q-card { background: var(--card-alt); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 12px; }
+  details { margin-top: 8px; }
+  summary { cursor: pointer; color: #7cb2ff; font-weight: 600; min-height: 36px; display: flex; align-items: center; }
+  pre.brief-box { white-space: pre-wrap; font-family: inherit; background: var(--card-alt); border: 1px solid var(--border); border-radius: 8px; padding: 12px; line-height: 1.55; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Interactive JD-Grounded Interview Drill</h1>
+    <div class="sub" id="prep-meta">Loading drill questions...</div>
+    <nav class="top-nav">
+      <a href="/">Dashboard &amp; CRM</a>
+      <a href="/analytics">Analytics</a>
+      <a href="/prep" class="active">Interview Prep</a>
+      <a href="/profile">Profile &amp; Resume</a>
+      <a href="/export-template">Template ZIP</a>
+    </nav>
+  </div>
+  <div class="controls" style="margin:0">
+    <select id="target-select" onchange="selectTarget()"></select>
+    <span class="pill ok" id="ready-pill">Ready: 0 / 0</span>
+  </div>
+</header>
+<main>
+  <section class="card" id="alert-box"></section>
+  <section class="card">
+    <h2>8-10 Practice Questions (Strictly Grounded in candidate_profile.json)</h2>
+    <div id="questions-list"></div>
+  </section>
+  <section class="card">
+    <h2>Generated Prep Brief Markdown (prep_brief.md)</h2>
+    <pre class="brief-box" id="brief-pre">Select an application or interview alert to preview prep_brief.md.</pre>
+  </section>
+</main>
+<div class="mobile-dock">
+  <a href="/"><button type="button">CRM</button></a>
+  <a href="/analytics"><button type="button">Analytics</button></a>
+  <a href="/profile"><button type="button">Profile</button></a>
+  <button onclick="loadPrep()">Refresh</button>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+let PREP = null;
+function esc(v) { return String(v || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.style.display = 'block';
+  clearTimeout(window.__tTimer); window.__tTimer = setTimeout(() => { el.style.display = 'none'; }, 2400);
+}
+function selectTarget() {
+  const v = document.getElementById('target-select').value;
+  if (!v) return;
+  const [kind, ...rest] = v.split(':');
+  const id = rest.join(':');
+  const qs = kind === 'alert' ? ('?alert_id=' + encodeURIComponent(id)) : ('?job_id=' + encodeURIComponent(id));
+  loadPrep(qs);
+}
+async function toggleRating(qId, newRating) {
+  const resp = await fetch('/api/prep/rating', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ brief_key: PREP.brief_key, question_id: qId, rating: newRating })
+  });
+  const data = await resp.json();
+  if (!data.ok) { showToast('Save failed: ' + (data.error || resp.status)); return; }
+  const q = (PREP.questions || []).find(x => x.id === qId);
+  if (q) q.rating = newRating;
+  renderPrep();
+  showToast('Marked ' + newRating);
+}
+function renderPrep() {
+  document.getElementById('prep-meta').textContent = `${PREP.company} — ${PREP.role}`;
+  const qs = PREP.questions || [];
+  const readyCount = qs.filter(q => q.rating === 'Ready').length;
+  document.getElementById('ready-pill').textContent = `Ready: ${readyCount} / ${qs.length}`;
+  const sel = document.getElementById('target-select');
+  sel.innerHTML = (PREP.targets || []).map(t => `<option value="${esc(t.kind + ':' + t.id)}">${esc(t.label)}</option>`).join('') || '<option value="">Profile General Drill</option>';
+
+  const al = PREP.alert;
+  const alertBox = document.getElementById('alert-box');
+  if (al) {
+    const linkTarget = al.meeting_url || al.link;
+    alertBox.innerHTML = `<div class="alert-item" style="margin:0"><div><span class="pill warn">${esc(al.category)} (${esc(al.platform)})</span> <strong>${esc(al.company)}</strong> — ${esc(al.role)}<div class="sub">${esc(al.subject || '')} ${al.scheduled_at ? '| Scheduled: ' + esc(al.scheduled_at) : ''} ${al.deadline_at ? '| Deadline: ' + esc(al.deadline_at) : ''}</div></div><div class="btn-row">${linkTarget ? `<a href="${esc(linkTarget)}" target="_blank"><button class="mini">Join / Open Link</button></a>` : ''}<a href="/api/interview/ics?id=${encodeURIComponent(al.id || '')}"><button class="mini primary">Download .ics</button></a></div></div>`;
+  } else {
+    alertBox.innerHTML = `<div class="sub">Practicing for <strong>${esc(PREP.company)}</strong> — ${esc(PREP.role)}. No calendar invite parsed yet for this row.</div>`;
+  }
+
+  document.getElementById('questions-list').innerHTML = qs.map((q, idx) => {
+    const isReady = q.rating === 'Ready';
+    const nextRating = isReady ? 'Needs Practice' : 'Ready';
+    return `<div class="q-card">
+      <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; align-items:center;">
+        <div><span class="pill">${idx + 1}. ${esc(q.category)}</span> <span class="pill ${isReady ? 'ok' : 'warn'}">${esc(q.rating)}</span></div>
+        <button class="mini ${isReady ? '' : 'start'}" onclick="toggleRating('${esc(q.id)}', '${esc(nextRating)}')">Mark ${esc(nextRating)}</button>
+      </div>
+      <div style="margin-top:8px; font-weight:600; line-height:1.45;">${esc(q.question)}</div>
+      <details><summary>Show Verified Grounded Answer (${esc(q.evidence_source)})</summary>
+        <div class="sub" style="color:var(--text); margin-top:6px; line-height:1.5;">${esc(q.reference_answer)}</div>
+      </details>
+    </div>`;
+  }).join('');
+  document.getElementById('brief-pre').textContent = PREP.prep_brief_md || 'No prep_brief.md generated yet for this role (still using your live verified profile drill above).';
+}
+async function loadPrep(overrideQs) {
+  const qs = overrideQs !== undefined ? overrideQs : window.location.search;
+  const resp = await fetch('/api/prep/questions' + (qs || ''));
+  if (resp.status === 401) { window.location.href = '/login'; return; }
+  PREP = await resp.json();
+  renderPrep();
+}
+loadPrep();
 </script>
 </body>
 </html>
@@ -1207,11 +1820,61 @@ def create_dashboard_server(
             if parsed.path == "/":
                 self._send_html(HTTPStatus.OK, _DASHBOARD_HTML)
                 return
+            if parsed.path == "/analytics":
+                self._send_html(HTTPStatus.OK, _ANALYTICS_HTML)
+                return
+            if parsed.path == "/prep":
+                self._send_html(HTTPStatus.OK, _PREP_HTML)
+                return
             if parsed.path == "/profile":
                 self._send_html(HTTPStatus.OK, _PROFILE_EDITOR_HTML)
                 return
             if parsed.path == "/api/state":
                 self._send_json(HTTPStatus.OK, load_dashboard_state(config))
+                return
+            if parsed.path == "/api/analytics":
+                profile = autopilot.load_json(config.profile_path) if config.profile_path.exists() else {}
+                applied_data = (
+                    autopilot.load_json(config.applied_jobs_path)
+                    if config.applied_jobs_path.exists()
+                    else {"applications": []}
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "user_name": config.user_name or "default",
+                        "candidate_name": str(profile.get("name") or "Candidate"),
+                        "analytics": compute_conversion_analytics(applied_data, profile),
+                    },
+                )
+                return
+            if parsed.path == "/api/prep/questions":
+                qs = parse_qs(parsed.query)
+                jid = (qs.get("job_id") or [""])[0]
+                aid = (qs.get("alert_id") or [""])[0]
+                self._send_json(HTTPStatus.OK, load_prep_drill_payload(config, job_id=jid, alert_id=aid))
+                return
+            if parsed.path == "/api/interview/ics":
+                qs = parse_qs(parsed.query)
+                aid = (qs.get("id") or [""])[0].strip()
+                tracker = autopilot.load_json(config.interview_tracker_path) if config.interview_tracker_path.exists() else {}
+                alerts = list(tracker.get("alerts", []) or [])
+                alert_obj = next((a for a in alerts if aid and str(a.get("id", "")) == aid), None)
+                if alert_obj is None and alerts and not aid:
+                    alert_obj = alerts[-1]
+                if alert_obj is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Interview alert not found"})
+                    return
+                profile = autopilot.load_json(config.profile_path) if config.profile_path.exists() else {}
+                ics_text = autopilot.build_interview_ics(alert_obj, profile=profile)
+                blob = ics_text.encode("utf-8")
+                fname = f"{autopilot.slugify(str(alert_obj.get('company') or 'interview'))}_invite.ics"
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/calendar; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Content-Length", str(len(blob)))
+                self.end_headers()
+                self.wfile.write(blob)
                 return
             if parsed.path == "/export-template":
                 tmpl_root = config.base_dir if (config.base_dir / "autopilot.py").is_file() else BASE_DIR
@@ -1290,6 +1953,18 @@ def create_dashboard_server(
                 if parsed.path == "/api/pipeline":
                     payload = json.loads(body.decode("utf-8")) if body else {}
                     res = update_pipeline_entry(config, save_lock, payload)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if parsed.path == "/api/exclusions/block-company":
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                    res = block_company_in_profile(config, save_lock, str(payload.get("company") or ""))
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if parsed.path == "/api/prep/rating":
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                    res = save_prep_rating(config, save_lock, payload)
                     self._send_json(HTTPStatus.OK, res)
                     return
 

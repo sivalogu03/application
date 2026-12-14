@@ -72,11 +72,13 @@ http://127.0.0.1:8765
 
 ### What You Can Do Locally on iPhone / iPad (`http://127.0.0.1:8765`)
 - **Resume Parsing & Profile Editor (`/profile`)**: Upload new `resume.pdf` files from the iOS Files sheet, extract industry domain, skills, certifications, and projects across any profession, and edit roles/cities/CTC ranges cleanly without editing JSON.
-- **Tailored Resume & Cover Letter PDFs**: Generate grounded, ATS-keyword `tailored_resume.pdf` and matching `cover.pdf` documents inside `applications/<company_role>/`.
-- **1-Page Interview Prep Briefs**: Read tailored `prep_brief.md` talking points mapping job requirements to your verified experience.
+- **Tailored Resume & Pre-Submit ATS Optimizer**: Generate grounded, ATS-keyword `tailored_resume.pdf` (checking and injecting missing verified skills/certifications/aliases) and matching `cover.pdf` documents inside `applications/<company_role>/`.
+- **Conversion Analytics (`/analytics`) & Exclusions (`/profile`)**: Track response, assessment, and interview rates by portal, resume variant, role, hour, and score; configure blocked companies/keywords and click **Block Company** in CRM.
+- **Interactive Interview Drill (`/prep`) & Calendar `.ics`**: Practice 8-10 JD-grounded questions (`Needs Practice` / `Ready`) alongside `prep_brief.md`, and tap **Download .ics** to add interviews/assessments straight to Apple Calendar.
 - **One-Tap Outreach Copy**: Copy <=295-character LinkedIn connection notes and cold email follow-up drafts directly to your iOS clipboard.
 - **Interview Pipeline CRM**: Track every application through `Applied` -> `Assessment` -> `HR Call` -> `Tech Round` -> `Offer` -> `Rejected`.
 - **Multi-User Isolation**: Pass `--user <name>` (e.g., `./setup.sh --user priya` and `./dashboard.sh --user priya`).
+- **Safe Self-Update**: Run `./update.sh` (backups stored in `backups/<timestamp>/` before `git pull --ff-only origin main`).
 
 ---
 

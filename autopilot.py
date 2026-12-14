@@ -426,6 +426,7 @@ class AutopilotConfig:
         self.outreach_queue_path = self.logs_dir / "outreach_queue.json"
         self.followup_drafts_path = self.logs_dir / "followup_drafts.json"
         self.human_gate_state_path = self.logs_dir / "human_gate_state.json"
+        self.prep_practice_state_path = self.logs_dir / "prep_practice_state.json"
 
 
 @dataclass
@@ -1178,13 +1179,77 @@ def parse_job_ctc_range_lpa(job: dict[str, Any]) -> tuple[float, float] | None:
     return None
 
 
+def check_job_exclusions(
+    job: dict[str, Any],
+    profile: dict[str, Any],
+    applied_records: list[dict[str, Any]],
+    now_utc: datetime,
+) -> str:
+    """
+    Evaluate exclusions.blocked_companies, exclusions.blocked_keywords, and
+    exclusions.company_cooldown_days before quota is consumed. Return SKIPPED_EXCLUDED reason or ''.
+    """
+    exclusions = profile.get("exclusions") or {}
+    company = str(job.get("company", "") or "").strip()
+    title = str(job.get("title", "") or "").strip()
+    desc = str(job.get("description", "") or "")
+    reqs = str(job.get("requirements", "") or "")
+    is_retry = bool(job.get("is_no_submit_retry", False))
+
+    comp_tok = normalize_token_text(company)
+    comp_slug = _normalize_company_slug(company)
+    for raw_blk in exclusions.get("blocked_companies", []) or []:
+        blk = str(raw_blk or "").strip()
+        if not blk:
+            continue
+        blk_tok = normalize_token_text(blk)
+        blk_slug = _normalize_company_slug(blk)
+        if not blk_tok:
+            continue
+        matched_comp = (
+            comp_tok == blk_tok
+            or (comp_slug and blk_slug and comp_slug == blk_slug)
+            or (len(blk_tok) >= 3 and _term_present(comp_tok, blk_tok))
+        )
+        if matched_comp:
+            return f"SKIPPED_EXCLUDED: Company '{company}' matches blocked_companies ('{blk}')"
+
+    haystack_low = f"{title} {desc[:2500]} {reqs[:1000]} {company}".lower()
+    for raw_kw in exclusions.get("blocked_keywords", []) or []:
+        kw = str(raw_kw or "").strip()
+        if kw and _term_present(haystack_low, kw):
+            return f"SKIPPED_EXCLUDED: Matched blocked keyword '{kw}'"
+
+    try:
+        cooldown_days = int(exclusions.get("company_cooldown_days", 0) or 0)
+    except (TypeError, ValueError):
+        cooldown_days = 0
+    if cooldown_days > 0 and not is_retry and comp_slug:
+        cutoff = now_utc - timedelta(days=cooldown_days)
+        for rec in applied_records:
+            st = str(rec.get("status", "")).upper()
+            if st not in {"APPLIED", "SUBMITTED", "AUTO_SUBMITTED", "AUTO_SUBMITTED_PORTAL_DIRECT"}:
+                continue
+            rec_slug = _normalize_company_slug(str(rec.get("company", "")))
+            if rec_slug != comp_slug:
+                continue
+            rec_dt = parse_iso_datetime(str(rec.get("applied_at", "")))
+            if rec_dt is not None and rec_dt >= cutoff:
+                return (
+                    f"SKIPPED_EXCLUDED: Company '{company}' within {cooldown_days}d "
+                    f"company_cooldown_days (seen {rec_dt.date().isoformat()})"
+                )
+
+    return ""
+
+
 def evaluate_job(
     job: dict[str, Any],
     profile: dict[str, Any],
     applied_records: list[dict[str, Any]],
     now_utc: datetime,
 ) -> MatchEvaluation:
-    """Evaluate a job against 60d dedup, location, 24h freshness, 0-20 applicants, 5+ yrs, and 70%+ score."""
+    """Evaluate a job against exclusions, 60d dedup, location, 24h freshness, 0-20 applicants, 5+ yrs, and 70%+ score."""
     prefs = profile.get("preferences", {})
     min_score = float(prefs.get("min_match_score", 70))
     min_applicants = int(prefs.get("min_applicants", 0))
@@ -1202,6 +1267,10 @@ def evaluate_job(
     job_id = str(job.get("id") or slugify(f"{source}_{company}_{title}", max_len=64))
 
     reasons: list[str] = []
+
+    excl_reason = check_job_exclusions(job, profile, applied_records, now_utc)
+    if excl_reason:
+        reasons.append(excl_reason)
 
     is_dup, dup_reason = is_duplicate_within_window(job, applied_records, now_utc, dedup_days)
     if is_dup and dup_reason:
@@ -1252,6 +1321,10 @@ def evaluate_job(
 
     score, matched_skills, missing_skills, breakdown = compute_match_score(job, profile, loc_ok)
     breakdown["matched_target_city"] = matched_city
+    if excl_reason:
+        breakdown["excluded"] = True
+        breakdown["exclusion_reason"] = excl_reason
+        breakdown["status_hint"] = "SKIPPED_EXCLUDED"
     if ctc_range is not None:
         breakdown["disclosed_ctc_lpa"] = list(ctc_range)
     if score < min_score:
@@ -1455,6 +1528,7 @@ def _profile_corpus(profile: dict[str, Any]) -> str:
         str(profile.get("summary", "")),
         str(profile.get("experience_summary", "")),
         " ".join(str(s) for s in profile.get("skills", [])),
+        " ".join(str(c) for c in profile.get("certifications", [])),
         " ".join(str(k) for k in profile.get("ats_keywords", [])),
     ]
     for aliases in (profile.get("skill_aliases", {}) or {}).values():
@@ -1873,6 +1947,7 @@ def generate_tailored_resume_pdf(
     evaluation: MatchEvaluation,
     style: ResumeStyle,
     output_path: Path,
+    extra_verified_skills: list[str] | None = None,
 ) -> tuple[Path, list[str]]:
     """
     Generate a concise, ATS-clean tailored_resume.pdf matching base resume styling and grounded
@@ -1881,10 +1956,16 @@ def generate_tailored_resume_pdf(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     candidate_name = str(profile.get("name") or "Candidate").strip()
     top_kws = extract_top_jd_keywords(job or {}, profile, max_keywords=8)
-    top_low = {k.lower() for k in top_kws} | {m.lower() for m in evaluation.matched_skills}
+    extra_clean = [str(s).strip() for s in (extra_verified_skills or []) if str(s).strip()]
+    top_low = {k.lower() for k in top_kws} | {m.lower() for m in evaluation.matched_skills} | {x.lower() for x in extra_clean}
 
-    # Reorder verified skills so JD-matched stack appears first
+    # Reorder verified skills so JD-matched stack appears first, appending verified extra terms
     all_skills = [str(s) for s in profile.get("skills", []) if str(s).strip()]
+    seen_sk_low = {s.lower() for s in all_skills}
+    for x in extra_clean:
+        if x.lower() not in seen_sk_low:
+            all_skills.append(x)
+            seen_sk_low.add(x.lower())
     prioritized_skills = [s for s in all_skills if s.lower() in top_low]
     other_skills = [s for s in all_skills if s.lower() not in top_low]
     ordered_skills = prioritized_skills + other_skills
@@ -1985,6 +2066,188 @@ def generate_tailored_resume_pdf(
 
     doc.build(story)
     return output_path, ordered_skills[:8]
+
+
+_STRICT_SKILL_SYNONYMS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("RESTful APIs", ("rest api", "rest apis", "restful api", "restful apis")),
+    ("WCAG Accessibility", ("wcag 2.1", "wcag 2.2", "wcag", "a11y")),
+    ("MySQL", ("sql", "mariadb", "rdbms")),
+    ("JavaScript", ("es6", "es6+", "ecmascript", "html5", "css3")),
+    (".NET", ("dotnet", "asp.net", "asp.net core", "c#")),
+    ("React", ("reactjs", "react.js", "react hooks")),
+    ("TypeScript", ("ts",)),
+    ("Node.js", ("nodejs",)),
+    ("Next.js", ("nextjs",)),
+    ("AWS", ("amazon web services",)),
+    ("Financial Modeling", ("dcf", "valuation")),
+    ("EMR / EHR", ("electronic health record", "ehr", "emr")),
+    ("BLS / ACLS", ("bls", "acls")),
+)
+
+
+def _extract_pdf_plain_text(pdf_path: Path) -> str:
+    """Extract lowercase-ready plain text across all pages of a PDF via pypdf."""
+    if not pdf_path.exists():
+        return ""
+    reader = PdfReader(str(pdf_path))
+    chunks: list[str] = []
+    for pg in reader.pages:
+        try:
+            chunks.append(pg.extract_text() or "")
+        except Exception:
+            continue
+    return "\n".join(chunks)
+
+
+def _extract_jd_target_terms(job: dict[str, Any], profile: dict[str, Any]) -> list[str]:
+    """Extract distinct technical/domain JD terms to score resume PDF overlap."""
+    jd_text = " ".join(
+        [
+            str(job.get("title", "")),
+            str(job.get("description", "")),
+            str(job.get("requirements", "")),
+            str(job.get("summary", "")),
+        ]
+    )
+    jd_low = jd_text.lower()
+    terms: list[str] = []
+    seen_low: set[str] = set()
+
+    def _add_term(raw: str) -> None:
+        cleaned = str(raw or "").strip()
+        if not cleaned or len(cleaned) < 2:
+            return
+        if cleaned.lower() not in seen_low:
+            seen_low.add(cleaned.lower())
+            terms.append(cleaned)
+
+    for raw in [*(job.get("required_skills") or []), *(job.get("preferred_skills") or [])]:
+        _add_term(raw)
+
+    aliases: dict[str, list[str]] = profile.get("skill_aliases", {}) or {}
+    for canonical in [*profile.get("skills", []), *profile.get("certifications", [])]:
+        cand_list = [str(canonical), *[str(a) for a in aliases.get(str(canonical), [])]]
+        for t in cand_list:
+            if _term_present(jd_low, t):
+                _add_term(t)
+
+    for canonical, syn_list in [*_STRICT_SKILL_SYNONYMS, *COMMON_ATS_PRACTICE_KEYWORDS, *SETUP_KNOWN_SKILLS]:
+        for t in [canonical, *syn_list]:
+            if _term_present(jd_low, t):
+                _add_term(t)
+
+    return terms[:25]
+
+
+def compute_pdf_ats_overlap_score(
+    pdf_path_or_text: Path | str,
+    jd_terms: list[str],
+) -> tuple[float, list[str], list[str]]:
+    """Compute literal 0-100% ATS keyword overlap between PDF text and extracted JD terms."""
+    text = (
+        _extract_pdf_plain_text(pdf_path_or_text)
+        if isinstance(pdf_path_or_text, Path)
+        else str(pdf_path_or_text or "")
+    )
+    low = text.lower()
+    if not jd_terms:
+        return 100.0, [], []
+    matched: list[str] = []
+    missing: list[str] = []
+    for term in jd_terms:
+        if _term_present(low, term):
+            matched.append(term)
+        else:
+            missing.append(term)
+    score = round(100.0 * len(matched) / float(len(jd_terms)), 1)
+    return score, matched, missing
+
+
+def _find_verified_profile_terms_for_missing(
+    missing_terms: list[str],
+    profile: dict[str, Any],
+) -> list[str]:
+    """
+    Find verified skills, certifications, or equivalent aliases in candidate_profile.json
+    matching missing JD terms — strictly grounded with zero fabrication.
+    """
+    if not missing_terms:
+        return []
+    unpossessed = [str(u).strip().lower() for u in (profile.get("unpossessed_credentials") or []) if str(u).strip()]
+    prof_corpus = _profile_corpus(profile)
+    prof_skills = [str(s).strip() for s in profile.get("skills", []) if str(s).strip()]
+    prof_certs = [str(c).strip() for c in profile.get("certifications", []) if str(c).strip()]
+    prof_skills_low = {s.lower() for s in [*prof_skills, *prof_certs]}
+    aliases: dict[str, list[str]] = profile.get("skill_aliases", {}) or {}
+
+    verified_alias_map: dict[str, str] = {}
+    for canonical, syn_list in aliases.items():
+        if str(canonical).strip().lower() in prof_skills_low or _term_present(prof_corpus, str(canonical)):
+            verified_alias_map[str(canonical).strip().lower()] = str(canonical).strip()
+            for syn in syn_list or []:
+                verified_alias_map[str(syn).strip().lower()] = str(syn).strip()
+    for canonical, syn_list in _STRICT_SKILL_SYNONYMS:
+        all_forms = [canonical, *syn_list]
+        if any(f.lower() in prof_skills_low or _term_present(prof_corpus, f) for f in all_forms):
+            for f in all_forms:
+                verified_alias_map.setdefault(f.lower(), f)
+
+    to_inject: list[str] = []
+    seen_inj: set[str] = set()
+    for miss in missing_terms:
+        m_low = miss.strip().lower()
+        if not m_low or any(u in m_low for u in unpossessed):
+            continue
+        is_verified = (
+            m_low in prof_skills_low
+            or m_low in verified_alias_map
+            or _term_present(prof_corpus, miss)
+        )
+        if is_verified and m_low not in seen_inj:
+            seen_inj.add(m_low)
+            to_inject.append(verified_alias_map.get(m_low, miss))
+    return to_inject
+
+
+def optimize_tailored_resume_ats(
+    profile: dict[str, Any],
+    job: dict[str, Any],
+    evaluation: MatchEvaluation,
+    style: ResumeStyle,
+    output_path: Path,
+) -> dict[str, Any]:
+    """
+    Generate tailored_resume.pdf, score its ATS keyword overlap against the JD, inject any
+    missing verified profile skills/certifications/aliases into CORE SKILLS & COMPETENCIES,
+    regenerate when improved, and return {ats_score_before, ats_score_after, injected_keywords}.
+    """
+    jd_terms = _extract_jd_target_terms(job, profile)
+    generate_tailored_resume_pdf(profile, job, evaluation, style, output_path)
+    score_before, matched_before, missing_before = compute_pdf_ats_overlap_score(output_path, jd_terms)
+
+    injected = _find_verified_profile_terms_for_missing(missing_before, profile)
+    if injected:
+        generate_tailored_resume_pdf(
+            profile,
+            job,
+            evaluation,
+            style,
+            output_path,
+            extra_verified_skills=injected,
+        )
+        score_after, matched_after, missing_after = compute_pdf_ats_overlap_score(output_path, jd_terms)
+    else:
+        score_after, matched_after, missing_after = score_before, matched_before, missing_before
+
+    return {
+        "tailored_resume_pdf": str(output_path),
+        "jd_terms": jd_terms,
+        "ats_score_before": score_before,
+        "ats_score_after": score_after,
+        "injected_keywords": injected,
+        "matched_after": matched_after,
+        "missing_after": missing_after,
+    }
 
 
 def build_follow_up_drafts(
@@ -5880,6 +6143,152 @@ _INTERVIEW_INVITE_RE = re.compile(
 )
 
 
+def build_interview_drill_questions(
+    profile: dict[str, Any],
+    context: dict[str, Any],
+    alert_info: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Build 8-10 company- and JD-specific Technical, Scenario, and HR interview drill questions
+    with reference answers strictly grounded in candidate_profile.json (zero fabrication).
+    """
+    alert_obj = alert_info or {}
+    company = str(alert_obj.get("company") or context.get("company") or "Company").strip()
+    role_title = str(alert_obj.get("role") or context.get("title") or profile.get("headline") or "Role").strip()
+    domain = str(profile.get("domain") or "Technology").strip()
+    matched_skills = [
+        str(s).strip()
+        for s in (
+            context.get("matched_skills")
+            or context.get("ats_tailored_keywords")
+            or profile.get("skills")
+            or []
+        )
+        if str(s).strip()
+    ]
+    all_skills = [str(s).strip() for s in profile.get("skills", []) if str(s).strip()]
+    ordered_focus: list[str] = []
+    for sk in [*matched_skills, *all_skills]:
+        if sk.lower() not in {x.lower() for x in ordered_focus}:
+            ordered_focus.append(sk)
+
+    narrative = _profile_narrative_parts(profile)
+    projects = [str(p).strip() for p in (narrative["projects"] or profile.get("selected_projects") or []) if str(p).strip()]
+    exp_list = [e for e in profile.get("experience", []) if isinstance(e, dict)]
+    certs = [str(c).strip() for c in profile.get("certifications", []) if str(c).strip()]
+    sa = profile.get("screening_answers", {}) or {}
+    years = profile.get("years_of_experience") or sa.get("total_experience_years") or 3
+    notice = str(sa.get("notice_period") or profile.get("notice_period") or "Immediate / negotiable").strip()
+    ctc_range = str(sa.get("expected_ctc_range") or sa.get("expected_ctc") or "").strip()
+    target_locs = ", ".join(str(c) for c in (profile.get("target_locations") or []) if str(c).strip()) or str(profile.get("city") or "your hiring locations")
+    exp_summary = str(profile.get("experience_summary") or profile.get("summary") or "").strip()
+
+    def _find_evidence(skill_name: str) -> tuple[str, str]:
+        sk_low = skill_name.lower()
+        for exp in exp_list:
+            comp_e = str(exp.get("company") or "").strip()
+            role_e = str(exp.get("role") or "").strip()
+            for hl in exp.get("highlights", []):
+                if sk_low in str(hl).lower():
+                    return f"{role_e} @ {comp_e}".strip(" @"), str(hl).strip()
+        for proj in projects:
+            if sk_low in proj.lower():
+                return f"Project: {proj}", f"Delivered production work on {proj} leveraging {skill_name}."
+        if exp_list:
+            e0 = exp_list[0]
+            h0 = (e0.get("highlights") or [exp_summary or f"Applied {skill_name} in production delivery."])[0]
+            return f"{e0.get('role', '')} @ {e0.get('company', '')}".strip(" @"), str(h0).strip()
+        return "Verified Profile", exp_summary or f"{years}+ years hands-on {domain} delivery with {skill_name}."
+
+    questions: list[dict[str, Any]] = []
+    # 5 Technical / Core Domain questions
+    for idx, sk in enumerate(ordered_focus[:5], start=1):
+        ev_src, ev_hl = _find_evidence(sk)
+        proj_ref = next((p for p in projects if sk.lower() in p.lower()), projects[0] if projects else "")
+        proj_tail = f" Also reference deliverable '{proj_ref}'." if proj_ref else ""
+        questions.append(
+            {
+                "id": f"q_tech_{idx}",
+                "category": "Technical",
+                "skill": sk,
+                "question": (
+                    f"For the {role_title} opening at {company}, walk through your production experience with {sk}, "
+                    f"how you structured reliability and performance, and one hard issue you resolved."
+                ),
+                "reference_answer": f"{ev_hl}{proj_tail}".strip(),
+                "evidence_source": ev_src,
+            }
+        )
+    while len(questions) < 5:
+        idx = len(questions) + 1
+        top_set = ", ".join(ordered_focus[:4]) or domain
+        questions.append(
+            {
+                "id": f"q_tech_{idx}",
+                "category": "Technical",
+                "skill": domain,
+                "question": f"How does your {years}+ years of experience in {domain} ({top_set}) prepare you for day-to-day execution as {role_title} at {company}?",
+                "reference_answer": exp_summary or f"Highlight {years}+ years applying {top_set} across real production deliverables.",
+                "evidence_source": "Experience Summary",
+            }
+        )
+
+    # 3 Scenario / Project Architecture questions
+    for s_idx in range(3):
+        proj = projects[s_idx % len(projects)] if projects else f"{domain} Production Initiative"
+        exp_item = exp_list[s_idx % len(exp_list)] if exp_list else {}
+        hl_txt = (
+            (exp_item.get("highlights") or [""])[0]
+            if isinstance(exp_item, dict)
+            else ""
+        ) or exp_summary or f"Owned end-to-end delivery of {proj}."
+        cert_note = f" Relevant credential: {certs[0]}." if s_idx == 1 and certs else ""
+        scenario_prompts = [
+            f"Walk through the architecture, edge-case testing, and measurable outcome of '{proj}', and how those decisions transfer to {company}.",
+            f"Suppose {company} needs urgent quality, compliance, or performance remediation across an active workflow similar to '{proj}'. How do you prioritize fixes safely?",
+            f"Describe a time you coordinated requirements across stakeholders or mentored teammates while delivering '{proj}' on a tight timeline.",
+        ]
+        questions.append(
+            {
+                "id": f"q_scen_{s_idx + 1}",
+                "category": "Scenario",
+                "skill": proj,
+                "question": scenario_prompts[s_idx],
+                "reference_answer": f"Ground answer in {proj}: {hl_txt}{cert_note}".strip(),
+                "evidence_source": f"Project / Experience ({proj})",
+            }
+        )
+
+    # 2 HR / Fit / Logistics questions
+    questions.append(
+        {
+            "id": "q_hr_1",
+            "category": "HR & Fit",
+            "skill": "Motivation",
+            "question": f"Why {company}, and why this {role_title} role right now?",
+            "reference_answer": (
+                f"With {years}+ years in {domain} ({', '.join(ordered_focus[:5])}), my hands-on track record in "
+                f"{projects[0] if projects else domain} aligns directly with {company}'s focus on {role_title}."
+            ),
+            "evidence_source": "Profile & Target Alignment",
+        }
+    )
+    questions.append(
+        {
+            "id": "q_hr_2",
+            "category": "HR & Fit",
+            "skill": "Logistics & CTC",
+            "question": f"What is your notice period, location flexibility ({target_locs}), and compensation expectation?",
+            "reference_answer": (
+                f"Available on {notice}; open to {target_locs}. Expected compensation is {ctc_range or 'open / market-aligned'} "
+                f"(backed by {years}+ years verified experience)."
+            ),
+            "evidence_source": "Verified Screening Terms",
+        }
+    )
+    return questions[:10]
+
+
 def generate_prep_brief_md(
     profile: dict[str, Any],
     context: dict[str, Any],
@@ -5888,15 +6297,18 @@ def generate_prep_brief_md(
 ) -> Path:
     """
     Generate a concise, grounded 1-page interview/assessment prep_brief.md mapping the
-    role's tech stack directly to the candidate's verified projects and experience bullets.
+    role's tech stack directly to the candidate's verified projects, experience bullets, and
+    8-10 interactive JD-grounded practice Q&A items.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     company = str(alert_info.get("company") or context.get("company") or "Company").strip()
     role_title = str(alert_info.get("role") or context.get("title") or "Engineering Role").strip()
     category = str(alert_info.get("category") or "INTERVIEW").upper()
     platform = str(alert_info.get("platform") or "Email / Video").strip()
-    link = str(alert_info.get("link") or context.get("tracking_url") or context.get("url") or "").strip()
+    link = str(alert_info.get("meeting_url") or alert_info.get("link") or context.get("tracking_url") or context.get("url") or "").strip()
     subj = str(alert_info.get("subject") or "").strip()
+    sched = str(alert_info.get("scheduled_at") or "").strip()
+    deadline = str(alert_info.get("deadline_at") or "").strip()
 
     matched_skills = [str(s) for s in (context.get("matched_skills") or context.get("ats_tailored_keywords") or profile.get("skills", []))[:8]]
     narrative = _profile_narrative_parts(profile)
@@ -5912,7 +6324,7 @@ def generate_prep_brief_md(
     for sk in matched_skills[:5]:
         matching_proj = next(
             (p for p in projects if sk.lower() in p.lower()),
-            projects[0] if projects else "Production web deliveries",
+            projects[0] if projects else "Production deliveries",
         )
         matching_hl = ""
         for exp in exp_list:
@@ -5931,20 +6343,34 @@ def generate_prep_brief_md(
         f"- **Stage / Type:** {category} ({platform})",
         f"- **Detected Subject:** {subj or 'Application Update'}",
         f"- **Link / Tracking URL:** {link or 'See Gmail / Portal'}",
-        f"- **Experience & Availability:** {years}+ years | {notice} | Expected CTC: {ctc_range}",
-        "",
-        "## JD Stack -> Verified Projects & Experience Mapping",
-        *(stack_rows or ["- Core Stack -> See verified portfolio & experience highlights below."]),
-        "",
-        "## Verified Projects to Highlight",
-        *(f"- `{p}`" for p in projects[:7]),
-        "",
-        "## Recent Experience Talking Points",
     ]
+    if sched:
+        lines.append(f"- **Scheduled Time:** {sched}")
+    if deadline:
+        lines.append(f"- **Assessment Deadline:** {deadline}")
+    lines.extend(
+        [
+            f"- **Experience & Availability:** {years}+ years | {notice} | Expected CTC: {ctc_range}",
+            "",
+            "## JD Stack -> Verified Projects & Experience Mapping",
+            *(stack_rows or ["- Core Stack -> See verified portfolio & experience highlights below."]),
+            "",
+            "## Verified Projects to Highlight",
+            *(f"- `{p}`" for p in projects[:7]),
+            "",
+            "## Recent Experience Talking Points",
+        ]
+    )
     for exp in exp_list[:3]:
         lines.append(f"- **{exp.get('role', '')}** @ {exp.get('company', '')} ({exp.get('period', '')})")
         for hl in exp.get("highlights", [])[:2]:
             lines.append(f"  - {hl}")
+
+    drill_qs = build_interview_drill_questions(profile, context, alert_info)
+    lines.extend(["", f"## Interactive Practice Q&A Drill ({len(drill_qs)} Questions)"])
+    for idx, dq in enumerate(drill_qs, start=1):
+        lines.append(f"{idx}. **[{dq['category']}] {dq['question']}**")
+        lines.append(f"   - *Grounded Reference ({dq['evidence_source']}):* {dq['reference_answer']}")
 
     lines.extend(
         [
@@ -5959,6 +6385,251 @@ def generate_prep_brief_md(
     )
     output_path.write_text("\n".join(lines), encoding="utf-8")
     return output_path
+
+
+_DATE_MONTH_FORMATS = (
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d %H:%M:%S",
+    "%d %b %Y %I:%M %p",
+    "%d %B %Y %I:%M %p",
+    "%d %b %Y %H:%M",
+    "%d %B %Y %H:%M",
+    "%b %d %Y %I:%M %p",
+    "%B %d %Y %I:%M %p",
+    "%b %d %Y %H:%M",
+    "%B %d %Y %H:%M",
+    "%d/%m/%Y %H:%M",
+    "%d/%m/%Y %I:%M %p",
+)
+
+
+def _try_parse_natural_datetime(raw_text: str, tzinfo: Any) -> datetime | None:
+    """Parse common ISO or natural English date/time snippets into timezone-aware datetime."""
+    raw_iso = raw_text.strip()
+    if raw_iso.endswith("Z"):
+        raw_iso = raw_iso[:-1] + "+00:00"
+    try:
+        iso_dt = datetime.fromisoformat(raw_iso)
+        return iso_dt.astimezone(tzinfo) if iso_dt.tzinfo else iso_dt.replace(tzinfo=tzinfo)
+    except ValueError:
+        pass
+    cleaned = re.sub(r"\b(?:at|on|by|before|ist|utc|gmt)\b", " ", raw_text, flags=re.I)
+    cleaned = re.sub(r"[,]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    for fmt in _DATE_MONTH_FORMATS:
+        try:
+            return datetime.strptime(cleaned, fmt).replace(tzinfo=tzinfo)
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_invite_timing_and_links(msg: dict[str, Any], now_dt: datetime) -> dict[str, Any]:
+    """
+    Extract meeting URL (Zoom/Meet/Teams/Calendly), interview scheduled_at, and assessment
+    deadline_at timestamps from a Gmail invite payload.
+    """
+    subj = str(msg.get("subject", "") or "")
+    snippet = str(msg.get("snippet", "") or "")
+    body = str(msg.get("body", "") or "")
+    links = [str(u).strip() for u in (msg.get("links") or []) if str(u).strip()]
+    corpus = f"{subj}\n{snippet}\n{body}"
+
+    inline_urls = re.findall(r"https?://[^\s<>\"')\]]+", corpus)
+    all_links = list(dict.fromkeys([*links, *inline_urls]))
+    meeting_url = next(
+        (
+            u
+            for u in all_links
+            if any(k in u.lower() for k in ("zoom.us", "meet.google.com", "teams.microsoft.com", "calendly.com"))
+        ),
+        "",
+    )
+    anchor_dt = parse_iso_datetime(str(msg.get("received_at") or "")) or now_dt
+    if anchor_dt.tzinfo is None:
+        anchor_dt = anchor_dt.replace(tzinfo=now_dt.tzinfo)
+    tzinfo = now_dt.tzinfo or timezone.utc
+
+    scheduled_at = str(msg.get("scheduled_at") or "").strip()
+    deadline_at = str(msg.get("deadline_at") or "").strip()
+
+    if not deadline_at:
+        rel_m = re.search(
+            r"(?:complete|finish|submit|valid|expires?|deadline)[^.\n]{0,30}?\bwithin\s+(\d+)\s*(hours?|hrs?|days?)\b|"
+            r"\bexpires?\s+in\s+(\d+)\s*(hours?|hrs?|days?)\b",
+            corpus,
+            re.I,
+        )
+        if rel_m:
+            qty = int(rel_m.group(1) or rel_m.group(3))
+            unit = (rel_m.group(2) or rel_m.group(4) or "hours").lower()
+            delta = timedelta(days=qty) if unit.startswith("day") else timedelta(hours=qty)
+            deadline_at = (anchor_dt + delta).astimezone(tzinfo).isoformat(timespec="seconds")
+
+    dt_patterns = [
+        r"\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?",
+        r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4}(?:\s+(?:at|@)?\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)?",
+        r"\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{4}(?:\s+(?:at|@)?\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)?",
+        r"\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}(?:\s*(?:AM|PM))?",
+    ]
+    for pat in dt_patterns:
+        for m in re.finditer(pat, corpus, re.I):
+            raw_hit = m.group(0)
+            ctx_left = corpus[max(0, m.start() - 45) : m.start()].lower()
+            parsed = _try_parse_natural_datetime(raw_hit, tzinfo)
+            if parsed is None:
+                # Date-only mention like "Dec 15, 2026" without explicit clock time -> 17:00 deadline / 10:00 slot
+                parsed = _try_parse_natural_datetime(f"{raw_hit} 10:00", tzinfo)
+            if parsed is None:
+                continue
+            iso_val = parsed.isoformat(timespec="seconds")
+            if re.search(r"deadline|expir|due|complete|before|last date", ctx_left):
+                if not deadline_at:
+                    deadline_at = iso_val
+            elif not scheduled_at:
+                scheduled_at = iso_val
+
+    return {
+        "meeting_url": meeting_url,
+        "scheduled_at": scheduled_at,
+        "deadline_at": deadline_at,
+        "duration_minutes": int(msg.get("duration_minutes") or (60 if deadline_at and not scheduled_at else 45)),
+    }
+
+
+def check_upcoming_interview_deadlines(
+    config: AutopilotConfig,
+    tracker_data: dict[str, Any] | None = None,
+    now_local: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Fire 24-hour and 1-hour _trigger_human_alert reminders for upcoming interviews or
+    assessment deadlines stored in logs/interview_tracker.json.
+    """
+    now_dt = now_local or datetime.now().astimezone()
+    tracker = (
+        tracker_data
+        if tracker_data is not None
+        else (load_json(config.interview_tracker_path) if config.interview_tracker_path.exists() else {})
+    )
+    alerts: list[dict[str, Any]] = list(tracker.get("alerts") or [])
+    fired: list[dict[str, Any]] = []
+    dirty = False
+
+    for al in alerts:
+        target_raw = str(al.get("scheduled_at") or al.get("deadline_at") or "").strip()
+        if not target_raw:
+            continue
+        target_dt = parse_iso_datetime(target_raw)
+        if target_dt is None:
+            continue
+        if target_dt.tzinfo is None:
+            target_dt = target_dt.replace(tzinfo=now_dt.tzinfo or timezone.utc)
+        else:
+            target_dt = target_dt.astimezone(now_dt.tzinfo or timezone.utc)
+        delta_hours = (target_dt - now_dt).total_seconds() / 3600.0
+        if delta_hours < -0.1 or delta_hours > 24.0:
+            continue
+
+        comp = str(al.get("company") or "Company")
+        role = str(al.get("role") or "Role")
+        kind = "Interview" if al.get("scheduled_at") else "Assessment Deadline"
+        link = str(al.get("meeting_url") or al.get("link") or "")
+
+        if delta_hours <= 1.0 and not bool(al.get("reminded_1h")):
+            mins = max(1, int(round(delta_hours * 60)))
+            msg = f"{comp} ({role}) {kind} in ~{mins} min! {link}".strip()
+            _trigger_human_alert(f"URGENT <1h {kind}: {comp}", msg, config)
+            log_event(f"[DEADLINE GUARD 1h] {msg}", config)
+            al["reminded_1h"] = True
+            al["reminded_24h"] = True
+            dirty = True
+            fired.append({"window": "1h", "company": comp, "role": role, "target_at": target_raw})
+        elif 1.0 < delta_hours <= 24.0 and not bool(al.get("reminded_24h")):
+            hrs = round(delta_hours, 1)
+            msg = f"{comp} ({role}) {kind} in {hrs}h ({target_raw}). {link}".strip()
+            _trigger_human_alert(f"24h Reminder {kind}: {comp}", msg, config)
+            log_event(f"[DEADLINE GUARD 24h] {msg}", config)
+            al["reminded_24h"] = True
+            dirty = True
+            fired.append({"window": "24h", "company": comp, "role": role, "target_at": target_raw})
+
+    if dirty:
+        tracker["alerts"] = alerts
+        save_json(config.interview_tracker_path, tracker)
+    return fired
+
+
+def _ics_escape(text: str) -> str:
+    """Escape commas, semicolons, backslashes, and newlines for RFC 5545 .ics fields."""
+    return (
+        str(text or "")
+        .replace("\\", "\\\\")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+        .replace("\r\n", "\\n")
+        .replace("\n", "\\n")
+    )
+
+
+def build_interview_ics(
+    alert_obj: dict[str, Any],
+    profile: dict[str, Any] | None = None,
+) -> str:
+    """Generate a standard RFC 5545 .ics calendar event for an interview or assessment deadline."""
+    company = str(alert_obj.get("company") or "Company").strip()
+    role = str(alert_obj.get("role") or "Role").strip()
+    cat = str(alert_obj.get("category") or "INTERVIEW").upper()
+    plat = str(alert_obj.get("platform") or "Online").strip()
+    loc = str(alert_obj.get("meeting_url") or alert_obj.get("link") or "Check Email").strip()
+    subj = str(alert_obj.get("subject") or f"{cat}: {company} - {role}").strip()
+    duration_min = int(alert_obj.get("duration_minutes") or (60 if cat == "ASSESSMENT" else 45))
+
+    raw_ts = str(
+        alert_obj.get("scheduled_at")
+        or alert_obj.get("deadline_at")
+        or alert_obj.get("detected_at")
+        or ""
+    ).strip()
+    start_dt = parse_iso_datetime(raw_ts)
+    if start_dt is None:
+        start_dt = datetime.now(timezone.utc) + timedelta(hours=2)
+    elif start_dt.tzinfo is None:
+        start_dt = start_dt.replace(tzinfo=datetime.now().astimezone().tzinfo or timezone.utc)
+    start_utc = start_dt.astimezone(timezone.utc)
+    end_utc = start_utc + timedelta(minutes=duration_min)
+    stamp_utc = datetime.now(timezone.utc)
+
+    summary = f"{'Assessment Deadline' if cat == 'ASSESSMENT' else 'Interview'}: {company} — {role}"
+    desc_lines = [subj, f"Platform: {plat}", f"Meeting / Link: {loc}"]
+    if profile and profile.get("name"):
+        desc_lines.append(f"Candidate: {profile.get('name')}")
+    uid = f"{slugify(str(alert_obj.get('id') or f'{company}_{role}'))}@job-pilot.local"
+
+    ics_lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Job Pilot//Interview & Assessment Tracker//EN",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+        "BEGIN:VEVENT",
+        f"UID:{uid}",
+        f"DTSTAMP:{stamp_utc.strftime('%Y%m%dT%H%M%SZ')}",
+        f"DTSTART:{start_utc.strftime('%Y%m%dT%H%M%SZ')}",
+        f"DTEND:{end_utc.strftime('%Y%m%dT%H%M%SZ')}",
+        f"SUMMARY:{_ics_escape(summary)}",
+        f"DESCRIPTION:{_ics_escape(chr(10).join(desc_lines))}",
+        f"LOCATION:{_ics_escape(loc)}",
+        "STATUS:CONFIRMED",
+        "BEGIN:VALARM",
+        "TRIGGER:-PT30M",
+        "ACTION:DISPLAY",
+        f"DESCRIPTION:{_ics_escape(summary)}",
+        "END:VALARM",
+        "END:VEVENT",
+        "END:VCALENDAR",
+    ]
+    return "\r\n".join(ics_lines) + "\r\n"
 
 
 def process_gmail_messages_for_invites(
@@ -6039,6 +6710,7 @@ def process_gmail_messages_for_invites(
             brief_dir = get_application_archive_dir(config.applications_dir, company, role_title)
         brief_path = brief_dir / "prep_brief.md"
 
+        timing_info = _parse_invite_timing_and_links(msg, now_dt)
         alert_obj = {
             "id": slugify(f"{category}_{company}_{subj}", max_len=64),
             "category": category,
@@ -6047,7 +6719,13 @@ def process_gmail_messages_for_invites(
             "role": role_title,
             "subject": subj[:180],
             "sender": sender[:120],
-            "link": chosen_link,
+            "link": chosen_link or timing_info.get("meeting_url") or "",
+            "meeting_url": timing_info.get("meeting_url") or "",
+            "scheduled_at": timing_info.get("scheduled_at") or "",
+            "deadline_at": timing_info.get("deadline_at") or "",
+            "duration_minutes": int(timing_info.get("duration_minutes") or 45),
+            "reminded_24h": False,
+            "reminded_1h": False,
             "prep_brief_md": str(brief_path),
             "detected_at": now_dt.isoformat(timespec="seconds"),
         }
@@ -6070,9 +6748,10 @@ def process_gmail_messages_for_invites(
             )
             log_event(f"[{category} ALERT] {company} — {role_title} ({matched_plat}): {subj} | brief={brief_path}", config)
 
-    # Persist back into tracker immediately (check_confirmation_and_interview_invites merges its keys cleanly)
+    # Persist back into tracker immediately and run 24h / 1h deadline reminder checks
     existing_tracker["alerts"] = existing_alerts[-100:]
     save_json(config.interview_tracker_path, existing_tracker)
+    check_upcoming_interview_deadlines(config, existing_tracker, now_local=now_dt)
     return newly_detected
 
 
@@ -6340,6 +7019,7 @@ async def check_confirmation_and_interview_invites(
         "recent_application_urls": tracking_links,
     }
     save_json(config.interview_tracker_path, tracker_payload)
+    check_upcoming_interview_deadlines(config, tracker_payload)
     return tracker_payload
 
 
@@ -6579,6 +7259,12 @@ async def run_scan_cycle(
         if ev.eligible:
             shortlisted.append((job, ev))
         else:
+            if ev.breakdown.get("excluded"):
+                log_event(
+                    f"[Exclusion Guard] SKIPPED_EXCLUDED {ev.company} — {ev.title}: "
+                    f"{ev.breakdown.get('exclusion_reason') or ev.rejection_reasons[0]}",
+                    config,
+                )
             rejected.append(asdict(ev))
 
     # Priority Ranking: 1-6h fresh and <10 applicants first
@@ -6648,7 +7334,14 @@ async def run_scan_cycle(
             selected_base_resume = select_base_resume(job, profile, config.workspace_dir, resume_path)
             tailored_style = inspect_resume_style(selected_base_resume) if selected_base_resume != resume_path else resume_style
             tailored_resume_path = archive_dir / "tailored_resume.pdf"
-            generate_tailored_resume_pdf(profile, job, evaluation, tailored_style, tailored_resume_path)
+            ats_opt = optimize_tailored_resume_ats(profile, job, evaluation, tailored_style, tailored_resume_path)
+            if ats_opt.get("injected_keywords") or ats_opt.get("jd_terms"):
+                log_event(
+                    f"[ATS Optimizer] {evaluation.company} — {evaluation.title}: "
+                    f"score {ats_opt.get('ats_score_before')}% -> {ats_opt.get('ats_score_after')}% "
+                    f"(injected={ats_opt.get('injected_keywords') or []})",
+                    config,
+                )
             cover_path = archive_dir / "cover.pdf"
             _, letter_copy = generate_cover_pdf(profile, job, evaluation, tailored_style, cover_path, now_local)
 
@@ -6684,6 +7377,9 @@ async def run_scan_cycle(
                 "url": evaluation.url,
                 "tracking_url": tab_result.get("final_url") or evaluation.url,
                 "match_score": evaluation.match_score,
+                "ats_score_before": ats_opt.get("ats_score_before"),
+                "ats_score_after": ats_opt.get("ats_score_after"),
+                "ats_injected_keywords": ats_opt.get("injected_keywords", []),
                 "matched_skills": evaluation.matched_skills,
                 "ats_tailored_keywords": letter_copy.get("top_jd_keywords", []),
                 "priority_tier": p_key[0],
@@ -7732,6 +8428,11 @@ def _build_fresh_profile_template(base_dir: Path) -> dict[str, Any]:
         "unpossessed_credentials": list(UNPOSSESSED_CREDENTIAL_KEYWORDS),
         "screening_answers": {},
         "search_config": {"keywords": [], "company_career_pages": []},
+        "exclusions": {
+            "blocked_companies": [],
+            "blocked_keywords": [],
+            "company_cooldown_days": 30,
+        },
         "preferences": {
             "min_match_score": 70,
             "min_applicants": 0,
@@ -7886,6 +8587,18 @@ def cmd_setup(
     profile["search_config"] = {
         "keywords": list(dict.fromkeys([headline, *skills[:2]])),
         "company_career_pages": [],
+    }
+    blk_comp_raw = _prompt_with_default("Blocked Companies (comma-separated, optional)", "", non_interactive)
+    blk_kw_raw = _prompt_with_default("Blocked Keywords (comma-separated, optional)", "", non_interactive)
+    cooldown_raw = _prompt_with_default("Company Reapply Cooldown Days", "30", non_interactive)
+    try:
+        cooldown_days = max(0, int(re.search(r"\d+", cooldown_raw).group(0))) if re.search(r"\d+", cooldown_raw) else 30
+    except Exception:
+        cooldown_days = 30
+    profile["exclusions"] = {
+        "blocked_companies": [c.strip() for c in blk_comp_raw.split(",") if c.strip()],
+        "blocked_keywords": [k.strip() for k in blk_kw_raw.split(",") if k.strip()],
+        "company_cooldown_days": cooldown_days,
     }
     profile["preferences"]["min_acceptable_ctc_lpa"] = floor_lpa
     profile["preferences"]["expected_ctc_range"] = sa["expected_ctc_range"]

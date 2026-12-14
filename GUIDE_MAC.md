@@ -82,10 +82,11 @@ Before running `./start.sh` for the very first time, quit Google Chrome complete
 ./dashboard.sh
 ```
 Open **`http://127.0.0.1:8765`** in Chrome or Safari to:
-- Start/Stop the daemon and track daily portal quotas.
-- Review applied jobs, change pipeline stages (`Applied`, `Assessment`, `HR Call`, `Tech Round`, `Offer`, `Rejected`), and add notes.
-- Open tailored `applications/<company_role>/tailored_resume.pdf`, `cover.pdf`, and `prep_brief.md` files.
-- One-click copy LinkedIn connection notes and cold email follow-up drafts.
+- Start/Stop the daemon, check ATS match optimization (`ats_score_before -> ats_score_after`), and track daily portal quotas.
+- Review applied jobs, change pipeline stages (`Applied`, `Assessment`, `HR Call`, `Tech Round`, `Offer`, `Rejected`), click **Block Company** to add exclusions, and edit `exclusions` at `/profile`.
+- Inspect conversion telemetry at `/analytics` (by portal, resume variant, role/keyword, hour-of-day, and ATS score cohorts).
+- Drill 8-10 JD-grounded interview questions (`Needs Practice` / `Ready`) at `/prep`, download `.ics` calendar invites, and get `<24h` / `<1h` deadline reminders.
+- Open tailored `applications/<company_role>/tailored_resume.pdf`, `cover.pdf`, and `prep_brief.md` files, and copy LinkedIn notes/cold emails.
 
 #### Control From Your iPhone / Android on the Same Wi-Fi (or Tailscale)
 ```bash
@@ -104,6 +105,12 @@ Shows `run_state.flag`, daemon PID liveness, active Chrome profile, application 
 ./stop.sh
 ```
 Sets `run_state.flag` to `STOPPED`, stops the background daemon **without closing your Chrome window**, prints a formatted summary table, and writes `logs/last_session_report.md`.
+
+### 6. Safe One-Command Self-Update (`./update.sh`)
+```bash
+./update.sh
+```
+Snapshots `candidate_profile.json`, `applied_jobs.json`, and `logs/` into `backups/<timestamp>/` before running `git pull --ff-only origin main`, preserving `.sh` permissions, and syncing `requirements.txt`.
 
 ---
 

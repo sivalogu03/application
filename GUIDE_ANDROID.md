@@ -77,8 +77,9 @@ In a second Termux session (swipe from the left edge -> **New Session**), run:
 ./dashboard.sh
 ```
 Then open **`http://127.0.0.1:8765`** in **Android Chrome**. From the touch-friendly mobile UI you can:
-- Monitor live daemon status and remaining daily platform quotas.
-- Tap **Start / Stop** or respond immediately to any **Human Gate / CAPTCHA** banner.
+- Monitor live daemon status, ATS match scores, and remaining daily platform quotas.
+- Tap **Start / Stop**, respond immediately to any **Human Gate / CAPTCHA** banner, or click **Block Company** on unwanted recruiters/agencies (`exclusions`).
+- View conversion analytics at `/analytics`, drill 8-10 JD-grounded interview questions (`Needs Practice` / `Ready`) at `/prep`, and download `.ics` calendar invites for assessments/interviews.
 - Generate and download tailored `tailored_resume.pdf`, `cover.pdf`, and 1-page interview `prep_brief.md` files.
 - Update CRM stages (`Applied`, `Assessment`, `HR Call`, `Tech Round`, `Offer`, `Rejected`) and save notes.
 - Tap **Copy LinkedIn Note** or **Copy Cold Email** with one touch.
@@ -97,7 +98,13 @@ Then open **`http://127.0.0.1:8765`** in **Android Chrome**. From the touch-frie
 ```
 Stops the daemon cleanly and writes `logs/last_session_report.md`.
 
-### 5. Multi-User Workspaces (`--user <name>`)
+### 5. Safe Self-Update (`./update.sh`)
+```bash
+./update.sh
+```
+Backs up `candidate_profile.json`, `applied_jobs.json`, and `logs/` to `backups/<timestamp>/` before pulling `origin/main` (`--ff-only`) and syncing `requirements.txt`.
+
+### 6. Multi-User Workspaces (`--user <name>`)
 Run separate workspaces for different profiles under `profiles/<name>/`:
 ```bash
 ./setup.sh --user alex

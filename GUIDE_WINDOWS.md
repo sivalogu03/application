@@ -109,9 +109,11 @@ In a terminal window, run:
 ```
 Open **`http://127.0.0.1:8765`** in Google Chrome to:
 - **Start / Stop** the daemon and watch remaining daily platform quotas.
-- **Track Applications (CRM)**: Filter by status or company, update pipeline stages (`Applied`, `Assessment`, `HR Call`, `Tech Round`, `Offer`, `Rejected`), save notes to `applied_jobs.json`, and open per-job `tailored_resume.pdf`, `cover.pdf`, and `prep_brief.md` files.
+- **Track Applications (CRM) & Exclusions**: Filter by status or company, update pipeline stages (`Applied`, `Assessment`, `HR Call`, `Tech Round`, `Offer`, `Rejected`), save notes, see ATS match optimization (`ats_score_before -> ats_score_after`), open `tailored_resume.pdf` / `cover.pdf` / `prep_brief.md`, or click **Block Company** on any row to add it to `exclusions.blocked_companies`.
+- **Conversion Analytics (`/analytics`)**: View response, assessment, and interview rates by portal, resume variant, role/keyword, hour-of-day, and shortlisted vs unreturned ATS scores.
+- **Interactive Interview Drill (`/prep`) & Calendar `.ics`**: Practice 8-10 company/JD-specific questions mapped to your verified projects (`Needs Practice` / `Ready`), download `.ics` calendar invites from Gmail alerts, and receive automatic `<24h` / `<1h` desktop alerts before interviews or assessment deadlines.
 - **Outreach & Follow-Up Hub**: Copy <=295-character LinkedIn connection notes and cold email follow-up drafts in one click.
-- **Profile Editor (`/profile`)**: Re-upload `resume.pdf` or update roles, cities, salary floor/range, and career URLs anytime.
+- **Profile Editor (`/profile`)**: Re-upload `resume.pdf` or update roles, cities, salary floor/range, `exclusions` (`blocked_companies`, `blocked_keywords`, `company_cooldown_days`), and career URLs anytime.
 
 #### Optional: Control From Your Phone (Same Wi-Fi / Tailscale)
 ```powershell
@@ -138,6 +140,13 @@ Displays:
 - Sets `run_state.flag` to `STOPPED` and terminates the daemon cleanly **without closing your Chrome window**.
 - Prints a formatted session application table in PowerShell.
 - Saves the Markdown report to `logs\last_session_report.md`.
+
+### 6. Safe One-Command Self-Update (`.\update`)
+To pull the latest improvements without overwriting or risking your profile/application history:
+```powershell
+.\update
+```
+Snapshots `candidate_profile.json`, `applied_jobs.json`, and `logs\` into `backups\<timestamp>\`, runs `git pull --ff-only origin main`, and syncs `requirements.txt`.
 
 ---
 
