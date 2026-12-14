@@ -1,0 +1,136 @@
+======================================================================
+HOW TO USE JOB PILOT (WINDOWS, MACOS, ANDROID, IPHONE & CLOUD)
+======================================================================
+
+What Job Pilot Does
+-------------------
+Job Pilot automates your job search and applications using your own
+signed-in Google Chrome browser on Windows, macOS, or Linux/Docker,
+and gives you a mobile-friendly Web Dashboard & CRM on any phone.
+It works for ANY profession (IT, Healthcare, Finance, HR, Sales,
+Engineering, Operations, Education, etc.) with zero fabricated claims:
+- Reads your resume.pdf and builds job-matched tailored_resume.pdf
+- Generates an ATS-keyword cover.pdf matching your resume style
+- Prepares 1-page interview prep briefs (prep_brief.md)
+- Captures recruiter LinkedIn notes & cold email follow-up drafts
+- Tracks your pipeline stages from Applied to Offer in your browser
+
+----------------------------------------------------------------------
+5-MINUTE SETUP BY DEVICE
+----------------------------------------------------------------------
+
+1. WINDOWS (10 / 11 PowerShell)
+-------------------------------
+  git clone https://github.com/sivalogu03/application.git
+  cd application
+  (Copy your resume.pdf into this folder)
+  powershell -ExecutionPolicy Bypass -File .\install.ps1
+
+  Close all Chrome windows once, then run:
+  .\start
+  .\dashboard        (open http://127.0.0.1:8765 in Chrome)
+
+2. MACOS (Terminal)
+-------------------
+  git clone https://github.com/sivalogu03/application.git
+  cd application
+  (Copy your resume.pdf into this folder)
+  chmod +x *.sh
+  ./install.sh
+
+  Quit Chrome completely (Cmd + Q) once, then run:
+  ./start.sh
+  ./dashboard.sh     (open http://127.0.0.1:8765 in Chrome)
+
+3. ANDROID (Termux — Install Termux from F-Droid or GitHub, NOT Play Store)
+---------------------------------------------------------------------------
+  pkg update -y && pkg upgrade -y && pkg install -y git
+  git clone https://github.com/sivalogu03/application.git
+  cd application
+  termux-setup-storage
+  cp ~/storage/downloads/resume.pdf .
+  chmod +x *.sh && ./install.sh
+  ./setup.sh
+  ./start.sh
+  ./dashboard.sh     (open http://127.0.0.1:8765 in Android Chrome)
+
+4. IPHONE / IPAD (iSH or a-Shell from App Store)
+------------------------------------------------
+  apk update && apk add git python3 py3-pip
+  git clone https://github.com/sivalogu03/application.git
+  cd application
+  (Copy resume.pdf into the iSH/a-Shell application folder via Files app)
+  chmod +x *.sh && ./setup.sh
+  ./dashboard.sh     (open http://127.0.0.1:8765 in Safari)
+
+  Note: iOS blocks desktop Chrome inside iSH/a-Shell. You can generate
+  tailored resumes, cover letters, prep briefs, and outreach messages on
+  your phone, or connect Safari to your PC/Mac or a Docker VPS running
+  the 24/7 browser daemon.
+
+----------------------------------------------------------------------
+EVERYDAY COMMANDS
+----------------------------------------------------------------------
+Action                   | Windows (PowerShell) | macOS / Linux / Termux
+-------------------------|----------------------|------------------------
+Setup / Reconfigure      | .\setup              | ./setup.sh
+Start 24/7 Autopilot     | .\start              | ./start.sh
+Check Status & Quotas    | .\status             | ./status.sh
+Stop & Save Report       | .\stop               | ./stop.sh
+Open Web & Mobile CRM    | .\dashboard          | ./dashboard.sh
+
+Tip: Don't like editing terminal prompts? Run .\dashboard (or ./dashboard.sh)
+and visit http://127.0.0.1:8765/profile to upload your resume.pdf and
+edit target roles, cities, salary expectations, Chrome profile, and URLs.
+
+----------------------------------------------------------------------
+CONTROL FROM YOUR PHONE (WI-FI OR TAILSCALE)
+----------------------------------------------------------------------
+On your Windows PC or Mac, run:
+  Windows:     .\dashboard --host 0.0.0.0 --pin auto
+  macOS/Linux: ./dashboard.sh --host 0.0.0.0 --pin auto
+
+Terminal prints:
+  Mobile / LAN URL : http://192.168.x.x:8765
+  Mobile Login PIN : 123456
+
+Open that link on your iPhone/Android phone, enter the 6-digit PIN, and:
+- Start or Stop the autopilot remotely
+- See an immediate banner whenever Chrome pauses for CAPTCHA or OTP
+- Update interview stages (Applied -> Assessment -> HR Call -> Tech Round -> Offer)
+- Copy LinkedIn connection notes and cold emails in one tap
+
+----------------------------------------------------------------------
+PHONE-ONLY CLOUD VPS MODE (DOCKER + NOVNC)
+----------------------------------------------------------------------
+On any Linux server with Docker:
+  docker compose up -d --build
+  docker compose logs -f
+
+Open http://YOUR_SERVER_IP:8765 for the PIN-protected Mobile CRM and
+http://YOUR_SERVER_IP:6080/vnc.html to solve any Chrome CAPTCHA in Safari
+or Android Chrome.
+
+----------------------------------------------------------------------
+SEPARATE PROFILES FOR FRIENDS & FAMILY (--user)
+----------------------------------------------------------------------
+Add "--user <name>" to any command to keep each person's resume,
+Chrome profile, and applied jobs isolated under profiles/<name>/:
+  .\setup --user priya        (or ./setup.sh --user priya)
+  .\dashboard --user priya    (or ./dashboard.sh --user priya)
+  .\start --user priya        (or ./start.sh --user priya)
+
+----------------------------------------------------------------------
+CAPTCHA, SAFETY & SHARING
+----------------------------------------------------------------------
+- Human Gate: If LinkedIn/Naukri/Indeed or a company site asks for
+  CAPTCHA or OTP, Job Pilot pauses and alerts you. Solve it in Chrome,
+  then click Continue in the dashboard banner (or popup).
+- Privacy: Git ignores candidate_profile.json, resume.pdf, applied_jobs.json,
+  chrome_profile_data/, profiles/, and logs/.
+- Clean Share ZIP: Click "Template ZIP" in the dashboard (/export-template)
+  to share clean code and guides without any of your personal files.
+
+Detailed platform guides:
+  README.md | GUIDE_WINDOWS.md | GUIDE_MAC.md | GUIDE_ANDROID.md | GUIDE_IPHONE.md
+======================================================================
