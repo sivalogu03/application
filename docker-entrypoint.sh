@@ -1,5 +1,5 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 export DISPLAY="${DISPLAY:-:99}"
 export JOB_PILOT_DOCKER=1
 

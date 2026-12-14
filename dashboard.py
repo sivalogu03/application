@@ -50,6 +50,7 @@ TEMPLATE_EXPORT_ALLOWLIST = (
     "dashboard.py",
     "candidate_profile.example.json",
     ".gitignore",
+    ".gitattributes",
     "requirements.txt",
     "install.ps1",
     "install.sh",

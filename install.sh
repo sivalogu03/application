@@ -1,8 +1,8 @@
-#!/usr/bin/env bash
-set -euo pipefail
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+#!/bin/sh
+set -eu
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 VENV_DIR="$ROOT_DIR/.venv"
-PY_BIN="$(command -v python3 || command -v python || true)"
+PY_BIN=$(command -v python3 || command -v python || true)
 if [ -z "$PY_BIN" ]; then
   echo "Python 3.10+ not found on PATH. Install Python 3 first." >&2
   exit 1

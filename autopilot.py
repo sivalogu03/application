@@ -66,22 +66,31 @@ def default_chrome_executable_path(platform_name: str | None = None) -> str:
                 return str(c)
         return str(candidates[0])
     if plat == "darwin":
+        home_dir = Path(os.environ.get("HOME") or Path.home())
         candidates = [
             Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-            Path.home() / "Applications" / "Google Chrome.app" / "Contents" / "MacOS" / "Google Chrome",
+            home_dir / "Applications" / "Google Chrome.app" / "Contents" / "MacOS" / "Google Chrome",
             Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
         ]
         for c in candidates:
             if c.exists():
-                return str(c)
-        return str(candidates[0])
+                return c.as_posix()
+        return "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    termux_prefix = (os.environ.get("PREFIX") or "").strip() or "/data/data/com.termux/files/usr"
+    for raw in (
+        f"{termux_prefix}/bin/chromium-browser",
+        f"{termux_prefix}/bin/chromium",
+        f"{termux_prefix}/bin/google-chrome",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+    ):
+        if Path(raw).exists():
+            return raw
     for bin_name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
         resolved = shutil.which(bin_name)
         if resolved:
             return resolved
-    for raw in ("/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"):
-        if Path(raw).exists():
-            return raw
     return ""
 
 
@@ -94,10 +103,11 @@ def default_chrome_user_data_dir(platform_name: str | None = None) -> Path:
     if plat.startswith("win"):
         local_app_data = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         return Path(local_app_data) / "Google" / "Chrome" / "User Data"
+    home_dir = Path(os.environ.get("HOME") or Path.home())
     if plat == "darwin":
-        return Path.home() / "Library" / "Application Support" / "Google" / "Chrome"
+        return home_dir / "Library" / "Application Support" / "Google" / "Chrome"
     xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
-    base_cfg = Path(xdg_cfg) if xdg_cfg else (Path.home() / ".config")
+    base_cfg = Path(xdg_cfg) if xdg_cfg else (home_dir / ".config")
     return base_cfg / "google-chrome"
 
 
@@ -371,7 +381,7 @@ class AutopilotConfig:
     use_gui_prompts: bool = True
     use_cdp: bool = True
     cdp_url: str = CHROME_CDP_URL
-    chrome_executable_path: str = CHROME_EXECUTABLE_PATH
+    chrome_executable_path: str = field(default_factory=default_chrome_executable_path)
     max_open_tabs: int = 10
     verify_confirmation_email: bool = True
     workspace_dir: Path = field(init=False)
@@ -7872,7 +7882,31 @@ def cmd_start(config: AutopilotConfig, verify_logins: bool = False) -> int:
     """Set run_state=RUNNING, auto-approve human_gate.flag, and start daemon without duplicates."""
     if not config.profile_path.exists():
         hint = f" --user {config.user_name}" if config.user_name else ""
-        print(f"Missing {config.profile_path}. Run '.\\setup{hint}' first.")
+        cli_setup = f".\\setup{hint}" if sys.platform.startswith("win") else f"./setup.sh{hint}"
+        print(f"Missing {config.profile_path}. Run '{cli_setup}' first.")
+        return 1
+
+    try:
+        prof_cfg = load_json(config.profile_path)
+    except Exception:
+        prof_cfg = {}
+    cdp_target = str(((prof_cfg.get("chrome_profile") or {}).get("cdp_url")) or config.cdp_url)
+    exe_cand = (
+        str(config.chrome_executable_path or "").strip()
+        if (config.chrome_executable_path and config.chrome_executable_path != CHROME_EXECUTABLE_PATH)
+        else default_chrome_executable_path()
+    )
+    exe_exists = bool(exe_cand and Path(exe_cand).exists())
+    if config.use_cdp and not exe_exists and not _is_cdp_endpoint_chrome(cdp_target):
+        print(
+            "Desktop Chrome/Chromium executable not found and no live Chrome DevTools endpoint "
+            f"is reachable at {cdp_target}."
+        )
+        print(
+            "Fallback notice: Sandboxed environments (such as iPhone iSH / a-Shell or Chromium-less "
+            "containers) still support './setup.sh' and './dashboard.sh' (tailored PDFs, prep drill, "
+            "analytics, and CRM), or you can point chrome_profile.cdp_url to a remote Chrome instance / Docker noVNC."
+        )
         return 1
 
     existing = read_pid_info(config.pid_path)
@@ -8624,7 +8658,10 @@ def cmd_setup(
     print(f"\nSetup complete!")
     print(f"  Profile saved : {config.profile_path}")
     print(f"  Applications  : {config.applied_jobs_path}")
-    print(f"  Next steps    : .\\start{user_flag} | .\\status{user_flag} | .\\stop{user_flag}")
+    if sys.platform.startswith("win"):
+        print(f"  Next steps    : .\\start{user_flag} | .\\status{user_flag} | .\\stop{user_flag}")
+    else:
+        print(f"  Next steps    : ./start.sh{user_flag} | ./status.sh{user_flag} | ./stop.sh{user_flag}")
     return 0
 
 
