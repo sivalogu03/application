@@ -3052,7 +3052,7 @@ def resolve_screening_answer(
         return str(sa.get("veteran_status", "Prefer not to say"))
     if any(k in q for k in ("diversity", "race", "ethnicity")):
         return str(sa.get("diversity_prefer_not_to_say", "Prefer not to say"))
-    if any(k in q for k in ("consent", "privacy", "terms", "agree", "acknowledge", "background check", "confirm", "certify")):
+    if any(k in q for k in ("consent", "privacy", "terms", "agree", "acknowledge", "background check", "confirm", "certify", "accept", "gdpr", "data processing", "declare", "declaration", "policy", "conditions")):
         return str(sa.get("background_check_consent", "Yes"))
 
     return synthesize_grounded_fallback_answer(
@@ -3156,7 +3156,16 @@ async def _auto_answer_single_frame(
                     return extra || el.name || el.id || '';
                 }
 
-                const els = document.querySelectorAll('input, textarea, select');
+                function collectDeep(root, sel) {
+                    const out = [];
+                    if (!root || !root.querySelectorAll) return out;
+                    out.push(...root.querySelectorAll(sel));
+                    for (const node of root.querySelectorAll('*')) {
+                        if (node.shadowRoot) out.push(...collectDeep(node.shadowRoot, sel));
+                    }
+                    return out;
+                }
+                const els = collectDeep(document, 'input, textarea, select');
                 for (let idx = 0; idx < els.length; idx++) {
                     const el = els[idx];
                     const style = window.getComputedStyle(el);
@@ -3267,9 +3276,18 @@ async def _auto_answer_single_frame(
                 try:
                     await frame.evaluate(
                         """({qName, labelText}) => {
-                            const radios = document.querySelectorAll(`input[type="radio"][name="${CSS.escape(qName)}"]`);
+                            const roots = [document];
+                            const radios = [];
+                            while (roots.length) {
+                                const r = roots.shift();
+                                radios.push(...r.querySelectorAll(`input[type="radio"][name="${CSS.escape(qName)}"]`));
+                                for (const ch of r.querySelectorAll('*')) {
+                                    if (ch.shadowRoot) roots.push(ch.shadowRoot);
+                                }
+                            }
                             for (const r of radios) {
-                                const lbl = r.id ? document.querySelector(`label[for="${CSS.escape(r.id)}"]`) : r.closest('label');
+                                const rootNode = r.getRootNode();
+                                const lbl = (r.id && rootNode.querySelector ? rootNode.querySelector(`label[for="${CSS.escape(r.id)}"]`) : null) || r.closest('label');
                                 const txt = (lbl ? lbl.innerText : r.value || '').trim();
                                 if (txt === labelText) {
                                     r.click();
@@ -3687,20 +3705,30 @@ _PORTAL_WIZARD_CONFIGS: dict[str, dict[str, Any]] = {
     "smartrecruiters": {
         "entry_triggers": [
             'button[data-test="apply-button"]',
+            'a[data-test="apply-button"]',
+            '[data-test="oneclick-apply"]',
+            '#st-apply',
             'a:has-text("I\'m interested")',
+            'button:has-text("I\'m interested")',
             'button:has-text("Apply Now")',
             'a:has-text("Apply Now")',
         ],
         "submit_selectors": [
             'button[data-test="submit-button"]',
-            'button:has-text("Submit")',
+            'button[data-test="footer-submit"]',
+            '[data-test="submit-application"]',
+            'button:has-text("Submit application")',
             'button:has-text("Send Application")',
+            'button:has-text("Submit")',
             'button[type="submit"]',
         ],
         "next_selectors": [
             'button[data-test="next-button"]',
+            'button[data-test="footer-next"]',
+            'button[data-test="continue-button"]',
             'button:has-text("Next")',
             'button:has-text("Continue")',
+            'button:has-text("Proceed")',
         ],
     },
     "greenhouse": {
@@ -3917,57 +3945,240 @@ async def _select_google_account_popup(google_page: Any, target_email: str, targ
     return email_low in (getattr(google_page, "url", "") or "").lower() or True
 
 
+_SSO_PROVIDER_SPECS: dict[str, tuple[str, ...]] = {
+    "google": (
+        'button:has-text("Continue with Google")',
+        'button:has-text("Sign in with Google")',
+        'button:has-text("Log in with Google")',
+        'button:has-text("Apply with Google")',
+        'a:has-text("Continue with Google")',
+        'a:has-text("Sign in with Google")',
+        'a:has-text("Apply with Google")',
+        '[role="button"]:has-text("Continue with Google")',
+        '[role="button"]:has-text("Sign in with Google")',
+        '[data-provider="google"]',
+        '[data-test*="google" i]',
+        'button[aria-label*="Google" i]',
+        'a[aria-label*="Google" i]',
+    ),
+    "indeed": (
+        'button:has-text("Continue with Indeed")',
+        'button:has-text("Sign in with Indeed")',
+        'button:has-text("Log in with Indeed")',
+        'button:has-text("Apply with Indeed")',
+        'a:has-text("Continue with Indeed")',
+        'a:has-text("Sign in with Indeed")',
+        'a:has-text("Apply with Indeed")',
+        '[role="button"]:has-text("Continue with Indeed")',
+        '[role="button"]:has-text("Apply with Indeed")',
+        '[data-provider="indeed"]',
+        '[data-test*="indeed" i]',
+        'button[aria-label*="Indeed" i]',
+        'a[aria-label*="Indeed" i]',
+    ),
+    "linkedin": (
+        'button:has-text("Continue with LinkedIn")',
+        'button:has-text("Sign in with LinkedIn")',
+        'button:has-text("Log in with LinkedIn")',
+        'button:has-text("Apply with LinkedIn")',
+        'button:has-text("Autofill with LinkedIn")',
+        'a:has-text("Continue with LinkedIn")',
+        'a:has-text("Sign in with LinkedIn")',
+        'a:has-text("Apply with LinkedIn")',
+        'a:has-text("Autofill with LinkedIn")',
+        '[role="button"]:has-text("Continue with LinkedIn")',
+        '[role="button"]:has-text("Apply with LinkedIn")',
+        '[data-provider="linkedin"]',
+        '[data-test*="linkedin" i]',
+        'button[aria-label*="LinkedIn" i]',
+        'a[aria-label*="LinkedIn" i]',
+    ),
+}
+
+
+async def _complete_oauth_consent_popup(
+    oauth_page: Any,
+    provider: str,
+    profile: dict[str, Any],
+) -> bool:
+    """
+    Complete Google, LinkedIn, or Indeed OAuth popup/redirect consent automatically using the
+    already signed-in Chrome profile. Returns False if provider prompts for an unsigned password.
+    """
+    email = str(profile.get("email") or profile.get("chrome_profile", {}).get("email") or "").strip()
+    name = str(profile.get("name") or profile.get("chrome_profile", {}).get("display_name") or "").strip()
+    if provider == "google":
+        try:
+            await oauth_page.wait_for_load_state("domcontentloaded", timeout=8000)
+            await oauth_page.wait_for_timeout(800)
+        except Exception:
+            pass
+        try:
+            has_pwd = await oauth_page.locator('input[type="password"]:visible').count() > 0
+        except Exception:
+            has_pwd = False
+        if has_pwd and not email:
+            return False
+        return await _select_google_account_popup(oauth_page, email, name)
+
+    try:
+        await oauth_page.wait_for_load_state("domcontentloaded", timeout=8000)
+        await oauth_page.wait_for_timeout(900)
+    except Exception:
+        pass
+
+    try:
+        has_pwd = await oauth_page.locator('input[type="password"]:visible').count() > 0
+        if has_pwd:
+            # Provider Chrome session is not signed in yet; do not hang here
+            return False
+    except Exception:
+        pass
+
+    for consent_sel in (
+        '#oauth__auth-form__submit-btn',
+        'button:has-text("Allow")',
+        'button:has-text("Authorize")',
+        'button:has-text("Continue")',
+        'button:has-text("Accept")',
+        'button:has-text("Confirm")',
+        'button:has-text("Apply")',
+        'button[type="submit"]:not(:has-text("Cancel"))',
+    ):
+        try:
+            btn = oauth_page.locator(consent_sel)
+            if await btn.count() > 0 and await btn.first.is_visible() and await btn.first.is_enabled():
+                url_now = (getattr(oauth_page, "url", "") or "").lower()
+                if any(dom in url_now for dom in ("linkedin.com", "indeed.com", "accounts.google.com")):
+                    await btn.first.click(timeout=5000)
+                    await oauth_page.wait_for_timeout(1200)
+                    return True
+        except Exception:
+            continue
+    return True
+
+
+async def _click_deep_shadow_sso(frm: Any, provider: str) -> bool:
+    """Fallback clicker for SmartRecruiters / custom web component SSO buttons inside open shadowRoots."""
+    try:
+        return bool(
+            await frm.evaluate(
+                """(prov) => {
+                    const re = new RegExp(`(?:continue|sign\\\\s*in|log\\\\s*in|apply|autofill)\\\\s+(?:with\\\\s+)?${prov}`, 'i');
+                    const queue = [document];
+                    while (queue.length) {
+                        const root = queue.shift();
+                        const candidates = root.querySelectorAll('button, a, [role="button"], spl-button, oc-button, [data-provider]');
+                        for (const el of candidates) {
+                            const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('data-provider') || '').trim();
+                            const st = window.getComputedStyle(el);
+                            if (st.display === 'none' || st.visibility === 'hidden' || el.disabled) continue;
+                            if (re.test(txt) || (el.getAttribute('data-provider') || '').toLowerCase() === prov) {
+                                el.click();
+                                return true;
+                            }
+                        }
+                        for (const child of root.querySelectorAll('*')) {
+                            if (child.shadowRoot) queue.push(child.shadowRoot);
+                        }
+                    }
+                    return false;
+                }""",
+                provider,
+            )
+        )
+    except Exception:
+        return False
+
+
+async def _try_sso_provider_login(
+    page: Any,
+    session: BrowserSession,
+    profile: dict[str, Any],
+    providers: tuple[str, ...] = ("google", "indeed", "linkedin"),
+    tried_providers: set[str] | None = None,
+) -> str:
+    """
+    Automatically sign in / apply via Google, Indeed, or LinkedIn SSO buttons across frames & Shadow DOM,
+    handling both OAuth popups and same-tab redirects cleanly. Returns matched provider key or ''.
+    """
+    for provider in providers:
+        if tried_providers is not None and provider in tried_providers:
+            continue
+        selectors = list(_SSO_PROVIDER_SPECS.get(provider, ()))
+        for frm in await _collect_active_frames(page):
+            clicked_el = None
+            for sel in selectors:
+                loc = frm.locator(sel)
+                try:
+                    if await loc.count() > 0 and await loc.first.is_visible() and await loc.first.is_enabled():
+                        clicked_el = loc.first
+                        break
+                except Exception:
+                    continue
+            popup_page = None
+            triggered = False
+            if clicked_el is not None:
+                clicked_ok = False
+                try:
+                    async with session.context.expect_page(timeout=4000) as pop:
+                        await clicked_el.click(timeout=5000)
+                        clicked_ok = True
+                    popup_page = await pop.value
+                    triggered = True
+                except Exception:
+                    triggered = clicked_ok
+            else:
+                try:
+                    async with session.context.expect_page(timeout=3500) as pop:
+                        triggered = await _click_deep_shadow_sso(frm, provider)
+                    if triggered:
+                        popup_page = await pop.value
+                except Exception:
+                    pass
+
+            if not triggered:
+                continue
+            if tried_providers is not None:
+                tried_providers.add(provider)
+
+            if popup_page is not None:
+                session.track_temp_job_tab(popup_page)
+                ok = await _complete_oauth_consent_popup(popup_page, provider, profile)
+                try:
+                    if not ok and not popup_page.is_closed():
+                        await session.close_tab(popup_page)
+                except Exception:
+                    pass
+                if not ok:
+                    continue
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=6000)
+                except Exception:
+                    pass
+                return provider
+
+            await page.wait_for_timeout(1600)
+            cur_url_low = (getattr(page, "url", "") or "").lower()
+            if any(dom in cur_url_low for dom in ("accounts.google.com", "linkedin.com", "indeed.com")):
+                ok = await _complete_oauth_consent_popup(page, provider, profile)
+                if not ok:
+                    continue
+            try:
+                await page.wait_for_load_state("networkidle", timeout=6000)
+            except Exception:
+                pass
+            return provider
+    return ""
+
+
 async def _try_google_sso(
     page: Any,
     session: BrowserSession,
     profile: dict[str, Any],
 ) -> bool:
     """Click 'Continue with Google' / 'Sign in with Google' and pick the configured email if shown."""
-    google_selectors = [
-        'button:has-text("Continue with Google")',
-        'button:has-text("Sign in with Google")',
-        'button:has-text("Log in with Google")',
-        'a:has-text("Continue with Google")',
-        'a:has-text("Sign in with Google")',
-        '[role="button"]:has-text("Continue with Google")',
-        '[role="button"]:has-text("Sign in with Google")',
-        '[data-provider="google"]',
-        'button[aria-label*="Google" i]',
-        'a[aria-label*="Google" i]',
-    ]
-    email = str(profile.get("email") or profile.get("chrome_profile", {}).get("email") or "").strip()
-    name = str(profile.get("name") or profile.get("chrome_profile", {}).get("display_name") or "").strip()
-    for frm in await _collect_active_frames(page):
-        for sel in google_selectors:
-            loc = frm.locator(sel)
-            try:
-                if await loc.count() > 0 and await loc.first.is_visible():
-                    popup_page = None
-                    try:
-                        async with session.context.expect_page(timeout=4000) as pop:
-                            await loc.first.click(timeout=5000)
-                        popup_page = await pop.value
-                    except Exception:
-                        pass
-                    if popup_page is not None:
-                        session.track_temp_job_tab(popup_page)
-                        await _select_google_account_popup(popup_page, email, name)
-                        try:
-                            await page.wait_for_load_state("networkidle", timeout=6000)
-                        except Exception:
-                            pass
-                        return True
-                    await page.wait_for_timeout(1800)
-                    if "accounts.google.com" in (getattr(page, "url", "") or "").lower():
-                        await _select_google_account_popup(page, email, name)
-                    try:
-                        await page.wait_for_load_state("networkidle", timeout=6000)
-                    except Exception:
-                        pass
-                    return True
-            except Exception:
-                continue
-    return False
+    return bool(await _try_sso_provider_login(page, session, profile, providers=("google",)))
 
 
 async def _attempt_saved_portal_login(
@@ -4131,18 +4342,19 @@ async def _handle_career_portal_auth(
     session: BrowserSession,
     profile: dict[str, Any],
     config: AutopilotConfig,
+    tried_sso_providers: set[str] | None = None,
 ) -> tuple[bool, str]:
     """
-    On direct company career portals: reuse active Chrome session, prioritize
-    'Continue with Google' (using configured email), try saved portal_accounts.json
-    credentials, or auto-register a new account. Pause ONLY for CAPTCHA / SMS / Email OTP.
+    On direct company career portals (including Freshworks / SmartRecruiters / Workday):
+    reuse active Chrome session, automatically sign in with Google, Indeed, or LinkedIn SSO,
+    try saved portal_accounts.json credentials, or auto-register. Pause ONLY for CAPTCHA / OTP.
     """
     captcha_or_otp = await _detect_captcha_or_otp_only(page)
     if captcha_or_otp:
         return False, "; ".join(captcha_or_otp)
 
     ats = detect_ats_platform(getattr(page, "url", "") or "")
-    # 1. Check if a password/Google gate exists at all
+    # 1. Check if a password field or Google / Indeed / LinkedIn SSO auth gate is visible
     has_auth_gate = False
     for frm in await _collect_active_frames(page):
         try:
@@ -4151,9 +4363,10 @@ async def _handle_career_portal_auth(
                     const pwd = document.querySelector('input[type="password"]');
                     const pwdVis = pwd && window.getComputedStyle(pwd).display !== 'none' && window.getComputedStyle(pwd).visibility !== 'hidden';
                     const txt = (document.body?.innerText || '').toLowerCase();
-                    const hasGoogle = !!document.querySelector('button, a, [role="button"]') && /continue with google|sign in with google/i.test(txt);
-                    const hasWall = /sign in to apply|log in to continue|sign in to continue|create account|create your account/.test(txt);
-                    return !!(pwdVis || hasGoogle || hasWall);
+                    const hasSso = !!document.querySelector('button, a, [role="button"], [data-provider], spl-button, oc-button') &&
+                        /(?:continue|sign\\s*in|log\\s*in|apply|autofill)\\s+(?:with\\s+)?(?:google|indeed|linkedin)/i.test(txt);
+                    const hasWall = /sign in to apply|log in to continue|sign in to continue|create account|create your account|smartprofile/.test(txt);
+                    return !!(pwdVis || hasSso || hasWall);
                 }"""
             )
             if detected:
@@ -4165,12 +4378,19 @@ async def _handle_career_portal_auth(
     if not has_auth_gate:
         return True, "NO_AUTH_GATE"
 
-    # Skip auto-registration on main LinkedIn/Naukri/Indeed home walls, but allow Google SSO if button present
-    if await _try_google_sso(page, session, profile):
+    # Try Google, Indeed, and LinkedIn SSO providers automatically
+    sso_used = await _try_sso_provider_login(
+        page,
+        session,
+        profile,
+        providers=("google", "indeed", "linkedin"),
+        tried_providers=tried_sso_providers,
+    )
+    if sso_used:
         captcha_or_otp = await _detect_captcha_or_otp_only(page)
         if captcha_or_otp:
             return False, "; ".join(captcha_or_otp)
-        return True, "GOOGLE_SSO"
+        return True, f"{sso_used.upper()}_SSO"
 
     if ats not in {"linkedin", "naukri", "indeed"}:
         accounts_store = _load_portal_accounts(config.portal_accounts_path)
@@ -4230,11 +4450,83 @@ _EXCLUDED_ACTION_LABELS = (
     "close",
     "dismiss",
     "skip",
+    "save as draft",
+    "save draft",
+    "draft",
+    "save & exit",
+    "save and exit",
+    "save for later",
+    "save & finish later",
+    "complete later",
+    "finish later",
+    "remind me later",
     "save job",
     "bookmark",
+    "back to job",
+    "return to search",
     "sign out",
     "logout",
 )
+
+
+async def _click_shadow_action_button(
+    page: Any,
+    include_terms: tuple[str, ...],
+) -> tuple[bool, str]:
+    """Deep shadow-DOM button fallback when custom Web Components hide labels from Playwright locators."""
+    for frm in await _collect_active_frames(page):
+        try:
+            res = await frm.evaluate(
+                """({inc, exc}) => {
+                    const queue = [document];
+                    while (queue.length) {
+                        const root = queue.shift();
+                        const els = root.querySelectorAll('button, input[type="submit"], a, [role="button"], spl-button, oc-button');
+                        for (const el of els) {
+                            const st = window.getComputedStyle(el);
+                            if (st.display === 'none' || st.visibility === 'hidden' || el.disabled) continue;
+                            const lbl = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+                            const low = lbl.toLowerCase();
+                            if (!low || exc.some(b => low.includes(b))) continue;
+                            if (inc.some(k => low.includes(k))) {
+                                el.scrollIntoView({block: 'center'});
+                                el.click();
+                                return {clicked: true, label: lbl};
+                            }
+                        }
+                        for (const child of root.querySelectorAll('*')) {
+                            if (child.shadowRoot) queue.push(child.shadowRoot);
+                        }
+                    }
+                    return {clicked: false, label: ''};
+                }""",
+                {"inc": list(include_terms), "exc": list(_EXCLUDED_ACTION_LABELS)},
+            )
+            if isinstance(res, dict) and res.get("clicked"):
+                return True, str(res.get("label") or "")
+        except Exception:
+            continue
+    return False, ""
+
+
+async def _has_visible_validation_errors(page: Any) -> bool:
+    """Detect active required-field / form validation errors preventing real submission."""
+    for frm in await _collect_active_frames(page):
+        try:
+            has_err = await frm.evaluate(
+                """() => {
+                    if (document.querySelector('[aria-invalid="true"], input:invalid, select:invalid, textarea:invalid')) {
+                        return true;
+                    }
+                    const txt = (document.body?.innerText || '').toLowerCase();
+                    return /(?:this field is required|please enter a valid|please select an option|required field|must accept|please agree to)/i.test(txt);
+                }"""
+            )
+            if has_err:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 async def _candidate_action_label(cand: Any) -> str:
@@ -4692,6 +4984,10 @@ async def process_tab_application(
 
         base_submit_selectors = [
             'button[aria-label*="Submit application" i]',
+            'button:has-text("Review & Submit")',
+            'button:has-text("Review and Submit")',
+            'button:has-text("Final Submit")',
+            'button:has-text("Finish & Apply")',
             'button:has-text("Submit Application")',
             'a:has-text("Submit Application")',
             'button:has-text("Send Application")',
@@ -4700,6 +4996,7 @@ async def process_tab_application(
             'a:has-text("Confirm & Apply")',
             'button:has-text("Confirm and Apply")',
             'button:has-text("Confirm & Submit")',
+            'button:has-text("Apply & Submit")',
             'button:has-text("Save & Apply")',
             'button:has-text("Update & Apply")',
             'button:has-text("Skip & Apply")',
@@ -4739,8 +5036,9 @@ async def process_tab_application(
         ]
 
         seen_step_signatures: dict[tuple[str, str], int] = {}
+        tried_sso_providers: set[str] = set()
 
-        for step in range(12):
+        for step in range(18):
             tab_result["steps_executed"] = step + 1
             plat_now = tab_result["ats_platform"]
             wiz_cfg = _PORTAL_WIZARD_CONFIGS.get(plat_now, {})
@@ -4761,9 +5059,15 @@ async def process_tab_application(
                     tab_result["submitted"] = True
                     break
 
-                auth_ok, auth_note = await _handle_career_portal_auth(active_page, session, profile, config)
+                auth_ok, auth_note = await _handle_career_portal_auth(
+                    active_page, session, profile, config, tried_sso_providers=tried_sso_providers
+                )
                 if auth_note != "NO_AUTH_GATE":
                     tab_result["auth_method"] = auth_note
+                    if auth_note.endswith("_SSO"):
+                        await _wait_for_page_settle(active_page, timeout_ms=5000)
+                        tab_result["final_url"] = active_page.url
+                        tab_result["ats_platform"] = detect_ats_platform(active_page.url)
                 if not auth_ok:
                     tab_result["gates_triggered"].append(auth_note)
                     decision = await prompt_human_gate(
@@ -4814,11 +5118,30 @@ async def process_tab_application(
 
             submit_btn = await _find_visible_button(active_page, submit_selectors)
             if submit_btn is not None:
+                url_before = str(active_page.url or "")
+                sub_lbl = (await _candidate_action_label(submit_btn)).lower()
+                sub_sig = (url_before, f"submit:{sub_lbl}")
+                seen_step_signatures[sub_sig] = seen_step_signatures.get(sub_sig, 0) + 1
                 active_page = await _click_action_follow_tab(active_page, session, submit_btn)
                 await _wait_for_page_settle(active_page, timeout_ms=5000)
                 tab_result["final_url"] = active_page.url
                 tab_result["ats_platform"] = detect_ats_platform(active_page.url)
                 on_screen = await _check_onscreen_application_state(active_page, clicked_apply=True)
+                still_blocking = (
+                    on_screen != "APPLIED"
+                    and str(active_page.url or "") == url_before
+                    and (
+                        await _has_visible_validation_errors(active_page)
+                        or await _find_visible_button(active_page, submit_selectors) is not None
+                    )
+                    and seen_step_signatures[sub_sig] <= 2
+                )
+                if still_blocking:
+                    log_event(
+                        f"Follow-up submit check for {evaluation.company} — {evaluation.title}: filling remaining required inputs before confirming.",
+                        config,
+                    )
+                    continue
                 tab_result["on_screen_confirmed"] = on_screen == "APPLIED"
                 tab_result["hitl_decision"] = "AUTO_SUBMITTED"
                 tab_result["submitted"] = True
@@ -4839,6 +5162,34 @@ async def process_tab_application(
                 tab_result["final_url"] = active_page.url
                 tab_result["ats_platform"] = detect_ats_platform(active_page.url)
                 continue
+
+            # Shadow-DOM fallback for modern Web Components (e.g. SmartRecruiters OneClick spl-button)
+            shadow_sub, shadow_sub_lbl = await _click_shadow_action_button(
+                active_page,
+                ("submit application", "send application", "confirm & submit", "submit"),
+            )
+            if shadow_sub:
+                await _wait_for_page_settle(active_page, timeout_ms=5000)
+                tab_result["final_url"] = active_page.url
+                on_screen = await _check_onscreen_application_state(active_page, clicked_apply=True)
+                if on_screen == "APPLIED" or not await _has_visible_validation_errors(active_page):
+                    tab_result["on_screen_confirmed"] = on_screen == "APPLIED"
+                    tab_result["hitl_decision"] = "AUTO_SUBMITTED"
+                    tab_result["submitted"] = True
+                    break
+                continue
+
+            shadow_next, shadow_next_lbl = await _click_shadow_action_button(
+                active_page,
+                ("save & continue", "save and continue", "review", "proceed", "continue", "next", "apply now", "i'm interested"),
+            )
+            if shadow_next:
+                sig = (str(active_page.url or ""), f"shadow:{shadow_next_lbl.lower()}")
+                seen_step_signatures[sig] = seen_step_signatures.get(sig, 0) + 1
+                if seen_step_signatures[sig] <= 2:
+                    await _wait_for_page_settle(active_page, timeout_ms=5000)
+                    tab_result["final_url"] = active_page.url
+                    continue
 
             page_state = await _check_onscreen_application_state(active_page, clicked_apply=clicked_apply)
             if page_state == "APPLIED":

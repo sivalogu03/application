@@ -67,5 +67,6 @@ application/
 ## Privacy & Per-Project Data Isolation
 
 - **Zero Shared Personal Data**: `.gitignore` and `.gitattributes` keep `candidate_profile.json`, `resume.pdf`, `resume_*.pdf`, `applied_jobs.json`, `chrome_profile_data/`, `profiles/`, `logs/`, `applications/`, `backups/`, `*.pid`, `*.flag`, and `.venv/` strictly local to your folder.
+- **Auto Google / Indeed / LinkedIn SSO & Zero-Draft Submit**: Portals requiring login (such as Freshworks / SmartRecruiters, Workday, and Greenhouse) automatically trigger **Continue with Google / Indeed / LinkedIn** via your signed-in Chrome profile, skip **Save as Draft** buttons, and walk every step until final submission across Windows, macOS, Android Termux, and Linux/Docker.
 - **Per-Workspace Isolation**: Every clone or `--user <name>` profile stores only that person's chosen resume PDF, settings, and applications inside its own folder.
 - **Safe Clean Sharing**: **Template ZIP** (`GET /export-template`) exports scripts, container files, and guides only—never your resume, cookies, or personal records.
