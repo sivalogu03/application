@@ -21,6 +21,7 @@ import ctypes
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import html
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -49,6 +50,238 @@ from reportlab.platypus import HRFlowable, Paragraph, SimpleDocTemplate, Spacer
 
 BASE_DIR = Path(__file__).resolve().parent
 CHROME_CDP_URL = "http://127.0.0.1:9222"
+
+
+def _is_termux_env(platform_name: str | None = None) -> bool:
+    """Return True when running inside Android Termux."""
+    if platform_name and platform_name.lower().startswith(("win", "darwin")):
+        return False
+    return (
+        bool(os.environ.get("TERMUX_VERSION"))
+        or "com.termux" in (os.environ.get("PREFIX") or "")
+        or Path("/data/data/com.termux/files/usr").exists()
+    )
+
+
+def _find_termux_node_executable() -> str:
+    """Locate native Node.js executable on Android Termux so Playwright does not run its glibc node."""
+    env_node = (os.environ.get("PLAYWRIGHT_NODEJS_PATH") or "").strip()
+    if env_node and Path(env_node).exists():
+        return env_node
+    termux_prefix = Path((os.environ.get("PREFIX") or "").strip() or "/data/data/com.termux/files/usr")
+    for cand in (termux_prefix / "bin" / "node", Path("/data/data/com.termux/files/usr/bin/node")):
+        if cand.exists():
+            return str(cand)
+    return shutil.which("node") or ""
+
+
+def _configure_termux_playwright_env() -> str:
+    """Ensure PLAYWRIGHT_NODEJS_PATH points to native Node.js on Android Termux."""
+    if not _is_termux_env():
+        return "bundled"
+    node_bin = _find_termux_node_executable()
+    if node_bin:
+        os.environ["PLAYWRIGHT_NODEJS_PATH"] = node_bin
+    return node_bin
+
+
+def detect_available_browsers(platform_name: str | None = None) -> list[dict[str, str]]:
+    """Return installed Chromium-family browsers detected on Windows, macOS, Termux, or Linux."""
+    plat = (platform_name or sys.platform).lower()
+    candidates: list[tuple[str, str, list[Path], Path | None]] = []
+
+    if plat.startswith("win"):
+        local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        pf = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+        pf86 = Path(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)")
+        candidates = [
+            (
+                "chrome",
+                "Google Chrome",
+                [
+                    pf / "Google" / "Chrome" / "Application" / "chrome.exe",
+                    pf86 / "Google" / "Chrome" / "Application" / "chrome.exe",
+                    local_app / "Google" / "Chrome" / "Application" / "chrome.exe",
+                ],
+                local_app / "Google" / "Chrome" / "User Data",
+            ),
+            (
+                "chrome-beta",
+                "Google Chrome Beta",
+                [pf / "Google" / "Chrome Beta" / "Application" / "chrome.exe"],
+                local_app / "Google" / "Chrome Beta" / "User Data",
+            ),
+            (
+                "brave",
+                "Brave Browser",
+                [
+                    pf / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+                    pf86 / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+                    local_app / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+                ],
+                local_app / "BraveSoftware" / "Brave-Browser" / "User Data",
+            ),
+            (
+                "edge",
+                "Microsoft Edge",
+                [
+                    pf86 / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                    pf / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                ],
+                local_app / "Microsoft" / "Edge" / "User Data",
+            ),
+            (
+                "chromium",
+                "Chromium",
+                [local_app / "Chromium" / "Application" / "chrome.exe"],
+                local_app / "Chromium" / "User Data",
+            ),
+        ]
+    elif plat == "darwin":
+        home_dir = Path(os.environ.get("HOME") or Path.home())
+        app_sup = home_dir / "Library" / "Application Support"
+        candidates = [
+            (
+                "chrome",
+                "Google Chrome",
+                [
+                    Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                    home_dir / "Applications" / "Google Chrome.app" / "Contents" / "MacOS" / "Google Chrome",
+                ],
+                app_sup / "Google" / "Chrome",
+            ),
+            (
+                "chromium",
+                "Chromium",
+                [
+                    Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+                    home_dir / "Applications" / "Chromium.app" / "Contents" / "MacOS" / "Chromium",
+                ],
+                app_sup / "Chromium",
+            ),
+            (
+                "brave",
+                "Brave Browser",
+                [Path("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser")],
+                app_sup / "BraveSoftware" / "Brave-Browser",
+            ),
+            (
+                "edge",
+                "Microsoft Edge",
+                [Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")],
+                app_sup / "Microsoft Edge",
+            ),
+        ]
+    else:
+        home_dir = Path(os.environ.get("HOME") or Path.home())
+        base_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (home_dir / ".config"))
+        termux_prefix = (os.environ.get("PREFIX") or "").strip() or "/data/data/com.termux/files/usr"
+        candidates = [
+            (
+                "termux-chromium",
+                "Termux Chromium",
+                [
+                    Path(f"{termux_prefix}/bin/chromium-browser"),
+                    Path(f"{termux_prefix}/bin/chromium"),
+                    Path(f"{termux_prefix}/bin/google-chrome"),
+                ],
+                base_cfg / "chromium",
+            ),
+            (
+                "chrome",
+                "Google Chrome",
+                [
+                    Path("/usr/bin/google-chrome"),
+                    Path("/usr/bin/google-chrome-stable"),
+                ],
+                base_cfg / "google-chrome",
+            ),
+            (
+                "chromium",
+                "Chromium",
+                [
+                    Path("/usr/bin/chromium"),
+                    Path("/usr/bin/chromium-browser"),
+                ],
+                base_cfg / "chromium",
+            ),
+            (
+                "brave",
+                "Brave Browser",
+                [Path("/usr/bin/brave-browser")],
+                base_cfg / "BraveSoftware" / "Brave-Browser",
+            ),
+            (
+                "edge",
+                "Microsoft Edge",
+                [Path("/usr/bin/microsoft-edge")],
+                base_cfg / "microsoft-edge",
+            ),
+        ]
+
+    found: list[dict[str, str]] = []
+    seen_exes: set[str] = set()
+    for bid, bname, exe_paths, ud_dir in candidates:
+        for ep in exe_paths:
+            if ep.exists():
+                key = str(ep).lower() if plat.startswith("win") else str(ep)
+                if key not in seen_exes:
+                    seen_exes.add(key)
+                    found.append(
+                        {
+                            "id": bid,
+                            "name": bname,
+                            "executable_path": ep.as_posix() if plat == "darwin" else str(ep),
+                            "user_data_dir": str(ud_dir) if ud_dir else "",
+                        }
+                    )
+                break
+
+    if not found and not plat.startswith(("win", "darwin")):
+        home_dir = Path(os.environ.get("HOME") or Path.home())
+        base_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (home_dir / ".config"))
+        for bin_name, lbl in (
+            ("google-chrome", "Google Chrome"),
+            ("google-chrome-stable", "Google Chrome"),
+            ("chromium", "Chromium"),
+            ("chromium-browser", "Chromium"),
+        ):
+            resolved = shutil.which(bin_name)
+            if resolved and resolved not in seen_exes:
+                seen_exes.add(resolved)
+                found.append(
+                    {
+                        "id": bin_name,
+                        "name": lbl,
+                        "executable_path": resolved,
+                        "user_data_dir": str(base_cfg / ("google-chrome" if "chrome" in bin_name else "chromium")),
+                    }
+                )
+    return found
+
+
+def list_chrome_profiles(user_data_dir: Path) -> list[dict[str, str]]:
+    """Return real browser profiles found inside user_data_dir/Local State, or [] if none exist."""
+    local_state = Path(user_data_dir) / "Local State"
+    if not local_state.is_file():
+        return []
+    out: list[dict[str, str]] = []
+    try:
+        cache = json.loads(local_state.read_text(encoding="utf-8-sig")).get("profile", {}).get("info_cache", {})
+        if isinstance(cache, dict):
+            for prof_dir, meta in cache.items():
+                if not isinstance(meta, dict):
+                    continue
+                out.append(
+                    {
+                        "profile_dir": str(prof_dir),
+                        "display_name": str(meta.get("name") or meta.get("gaia_name") or prof_dir).strip(),
+                        "email": str(meta.get("user_name") or "").strip(),
+                    }
+                )
+    except Exception:
+        return []
+    return out
 
 
 def default_chrome_executable_path(platform_name: str | None = None) -> str:
@@ -257,18 +490,49 @@ def seed_chrome_profile_data(
     target_name: str = "",
     target_email: str = "",
     config: AutopilotConfig | None = None,
+    profile_mode: str = "auto",
+    explicit_profile_dir: str = "",
 ) -> str:
     """
-    On first setup (when dest_user_data/Default is absent or unseeded), copy Local State and
-    the detected user Chrome profile from source_user_data into dest_user_data/Default so
-    Chrome 136+ allows --remote-debugging-port with existing logins.
+    Initialize dest_user_data/Default either as a completely fresh blank browser profile
+    ('fresh' or empty identity) OR by seeding Local State + the user's selected Chrome profile
+    from source_user_data so Chrome 136+ allows --remote-debugging-port.
     """
     dest_default = dest_user_data / "Default"
     seed_marker = dest_user_data / ".seed_complete.json"
-    detected_profile = detect_chrome_profile_dir(
-        source_user_data,
-        target_name=target_name,
-        target_email=target_email,
+    mode_norm = (profile_mode or "auto").strip().lower()
+    clean_explicit = (explicit_profile_dir or "").strip()
+    has_identity = bool(target_name.strip() or target_email.strip() or clean_explicit)
+
+    if mode_norm == "fresh" or (mode_norm == "auto" and not has_identity):
+        dest_user_data.mkdir(parents=True, exist_ok=True)
+        dest_default.mkdir(parents=True, exist_ok=True)
+        save_json(
+            seed_marker,
+            {
+                "source_profile": "FRESH_BLANK",
+                "profile_mode": "fresh",
+                "copied": 0,
+                "skipped_locked": 0,
+                "cookies_copied": True,
+                "seeded_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            },
+        )
+        if config is not None:
+            log_event(
+                f"Initialized fresh blank browser profile at {dest_default} (no external Chrome data imported).",
+                config,
+            )
+        return "FRESH_BLANK"
+
+    detected_profile = (
+        clean_explicit
+        if (clean_explicit and (source_user_data / clean_explicit).exists())
+        else detect_chrome_profile_dir(
+            source_user_data,
+            target_name=target_name,
+            target_email=target_email,
+        )
     )
     src_profile_dir = source_user_data / detected_profile
 
@@ -6290,44 +6554,102 @@ def _is_tcp_port_free(port: int) -> bool:
         return sock.connect_ex(("127.0.0.1", port)) != 0
 
 
+def _is_cdp_claimed_by_other_workspace(config: AutopilotConfig, cdp_url: str, profile_mode: str = "auto") -> bool:
+    """Return True if another workspace actively claims cdp_url with a different user_data_dir."""
+    norm_target = cdp_url.rstrip("/").lower()
+    my_ud = str(config.chrome_user_data_dir)
+    candidates: list[Path] = [config.base_dir / "logs" / "active_cdp.json"]
+    profiles_root = config.base_dir / "profiles"
+    if profiles_root.is_dir():
+        candidates.extend(profiles_root.glob("*/logs/active_cdp.json"))
+    for cdp_file in candidates:
+        try:
+            if cdp_file.resolve() == config.active_cdp_path.resolve() or not cdp_file.is_file():
+                continue
+            meta = load_json(cdp_file)
+            other_url = str(meta.get("cdp_url") or "").rstrip("/").lower()
+            other_ud = str(meta.get("user_data_dir") or "")
+            if other_url == norm_target and other_ud and other_ud != my_ud:
+                if config.workspace_dir != config.base_dir or profile_mode == "fresh":
+                    return True
+        except Exception:
+            continue
+    return False
+
+
 async def _launch_persistent_context(
     playwright_instance: Any,
     config: AutopilotConfig,
     profile: dict[str, Any] | None = None,
 ) -> BrowserSession:
     """
-    Attach over CDP (http://127.0.0.1:9222) or launch Google Chrome with a dedicated
-    non-default user-data-dir seeded from the matching Chrome profile so Chrome 136+ opens DevTools.
+    Attach over CDP (http://127.0.0.1:9222) or launch the user's chosen Chromium browser
+    with a dedicated workspace chrome_profile_data directory (fresh blank or seeded profile).
     """
+    chrome_cfg = (profile or {}).get("chrome_profile", {}) or {}
+    chosen_exe = str(chrome_cfg.get("executable_path") or "").strip()
+    effective_exe = (
+        chosen_exe
+        if (chosen_exe and Path(chosen_exe).exists())
+        else (
+            config.chrome_executable_path
+            if (config.chrome_executable_path and Path(config.chrome_executable_path).exists())
+            else default_chrome_executable_path()
+        )
+    )
+    chosen_source_raw = str(chrome_cfg.get("user_data_dir") or "").strip()
+    source_user_data = (
+        Path(chosen_source_raw).expanduser()
+        if (chosen_source_raw and Path(chosen_source_raw).exists())
+        else config.source_chrome_user_data_dir
+    )
+    profile_mode = str(chrome_cfg.get("profile_mode") or "auto").strip().lower()
+    explicit_profile_dir = str(chrome_cfg.get("profile_directory") or "").strip()
+
     if config.dry_run or not config.use_cdp:
         test_dir = config.base_dir / ".test_chrome_tmp"
         test_dir.mkdir(parents=True, exist_ok=True)
+        no_display = sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY")
+        use_headless = bool(config.headless or no_display)
+        launch_args = ["--disable-blink-features=AutomationControlled", "--no-first-run", "--no-default-browser-check"]
+        if not use_headless:
+            launch_args.append("--start-maximized")
+        if sys.platform.startswith("linux"):
+            launch_args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
+        if _is_termux_env():
+            launch_args.extend(["--disable-setuid-sandbox", "--no-zygote", "--disable-gpu-sandbox"])
         launch_kwargs: dict[str, Any] = {
             "user_data_dir": str(test_dir),
-            "headless": config.headless,
-            "args": ["--start-maximized", "--disable-blink-features=AutomationControlled"],
-            "viewport": None if not config.headless else {"width": 1366, "height": 860},
+            "headless": use_headless,
+            "args": launch_args,
+            "viewport": None if not use_headless else {"width": 1366, "height": 860},
             "timeout": 20000,
         }
-        if config.chrome_executable_path and Path(config.chrome_executable_path).exists():
-            launch_kwargs["executable_path"] = config.chrome_executable_path
-            if "chrome" in Path(config.chrome_executable_path).name.lower():
+        if effective_exe and Path(effective_exe).exists():
+            launch_kwargs["executable_path"] = effective_exe
+            if "chrome" in Path(effective_exe).name.lower():
                 launch_kwargs["channel"] = "chrome"
-        if sys.platform.startswith("linux"):
-            launch_kwargs["args"] = [*launch_kwargs["args"], "--no-sandbox", "--disable-dev-shm-usage"]
         context = await playwright_instance.chromium.launch_persistent_context(**launch_kwargs)
         return BrowserSession(context=context, attached_over_cdp=False)
 
-    chrome_cfg = (profile or {}).get("chrome_profile", {})
     target_name = str(chrome_cfg.get("display_name") or (profile or {}).get("name") or "").strip()
     target_email = str(chrome_cfg.get("email") or (profile or {}).get("email") or "").strip()
-    detected_source_profile = detect_chrome_profile_dir(
-        config.source_chrome_user_data_dir,
-        target_name=target_name,
-        target_email=target_email,
-    )
+    if profile_mode == "fresh":
+        detected_source_profile = "FRESH_BLANK"
+    elif explicit_profile_dir and (source_user_data / explicit_profile_dir).exists():
+        detected_source_profile = explicit_profile_dir
+    else:
+        detected_source_profile = detect_chrome_profile_dir(
+            source_user_data,
+            target_name=target_name,
+            target_email=target_email,
+        )
 
-    candidate_urls = [config.cdp_url]
+    candidate_urls: list[str] = []
+    cfg_cdp = str(chrome_cfg.get("cdp_url") or "").strip()
+    for u in (cfg_cdp, config.cdp_url):
+        if u and u not in candidate_urls:
+            candidate_urls.append(u)
     if config.active_cdp_path.exists():
         try:
             saved_url = str(load_json(config.active_cdp_path).get("cdp_url", "")).strip()
@@ -6337,11 +6659,13 @@ async def _launch_persistent_context(
             pass
 
     for cdp_url in candidate_urls:
+        if _is_cdp_claimed_by_other_workspace(config, cdp_url, profile_mode=profile_mode):
+            continue
         if _is_cdp_endpoint_chrome(cdp_url):
             browser = await playwright_instance.chromium.connect_over_cdp(cdp_url, timeout=5000)
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
             log_event(
-                f"Attached over CDP ({cdp_url}) to Chrome profile '{detected_source_profile}' ({target_email}).",
+                f"Attached over CDP ({cdp_url}) to browser profile '{detected_source_profile}' ({target_email or 'blank session'}).",
                 config,
             )
             save_json(
@@ -6350,6 +6674,7 @@ async def _launch_persistent_context(
                     "cdp_url": cdp_url,
                     "profile_directory": "Default",
                     "source_profile_directory": detected_source_profile,
+                    "profile_mode": profile_mode,
                     "user_data_dir": str(config.chrome_user_data_dir),
                 },
             )
@@ -6361,46 +6686,62 @@ async def _launch_persistent_context(
                 active_cdp_url=cdp_url,
             )
 
-    # First-time setup: seed non-default C:\job-pilot\chrome_profile_data\Default from real profile
+    # First-time setup: initialize dedicated non-default workspace/chrome_profile_data/Default
     detected_source_profile = seed_chrome_profile_data(
-        source_user_data=config.source_chrome_user_data_dir,
+        source_user_data=source_user_data,
         dest_user_data=config.chrome_user_data_dir,
         target_name=target_name,
         target_email=target_email,
         config=config,
+        profile_mode=profile_mode,
+        explicit_profile_dir=explicit_profile_dir,
     )
 
     preferred_port = urlparse(config.cdp_url).port or 9222
     chosen_port = preferred_port
     if not _is_tcp_port_free(preferred_port):
         log_event(
-            f"Port {preferred_port} is occupied by a non-Chrome listener; trying next free CDP port.",
+            f"Port {preferred_port} is occupied; selecting next free CDP port.",
             config,
         )
-        for p_num in range(preferred_port + 1, preferred_port + 15):
+        for p_num in range(preferred_port + 1, preferred_port + 25):
             if _is_tcp_port_free(p_num):
                 chosen_port = p_num
                 break
 
     target_cdp_url = f"http://127.0.0.1:{chosen_port}"
-    chrome_exe = config.chrome_executable_path or default_chrome_executable_path()
-    if not chrome_exe:
+    chrome_exe = effective_exe
+    if not chrome_exe or not Path(chrome_exe).exists():
         raise RuntimeError(
-            "Google Chrome / Chromium executable not found. Install Chrome or set CHROME_EXECUTABLE_PATH."
+            "Google Chrome / Chromium executable not found. Install Chrome/Chromium or select a browser in setup / /profile."
         )
+
+    no_display = sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY")
+    use_headless = bool(config.headless or no_display)
     chrome_cmd = [
         chrome_exe,
         f"--user-data-dir={config.chrome_user_data_dir}",
         "--profile-directory=Default",
         f"--remote-debugging-port={chosen_port}",
-        "--start-maximized",
+        "--no-first-run",
+        "--no-default-browser-check",
     ]
+    if use_headless:
+        chrome_cmd.extend(["--headless=new", "--disable-gpu", "--window-size=1366,860"])
+    else:
+        chrome_cmd.append("--start-maximized")
     if sys.platform.startswith("linux"):
         chrome_cmd.extend(["--no-sandbox", "--disable-dev-shm-usage"])
+    if _is_termux_env():
+        chrome_cmd.extend(["--disable-setuid-sandbox", "--no-zygote", "--disable-gpu-sandbox"])
+
+    config.logs_dir.mkdir(parents=True, exist_ok=True)
+    chrome_launch_log = config.logs_dir / "chrome_launch.log"
+    launch_log_handle = chrome_launch_log.open("w", encoding="utf-8", errors="replace")
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
+        "stdout": launch_log_handle,
+        "stderr": launch_log_handle,
         "close_fds": True,
     }
     if os.name == "nt":
@@ -6409,13 +6750,17 @@ async def _launch_persistent_context(
         )
     else:
         popen_kwargs["start_new_session"] = True
-    chrome_proc = subprocess.Popen(chrome_cmd, **popen_kwargs)
+    try:
+        chrome_proc = subprocess.Popen(chrome_cmd, **popen_kwargs)
+    finally:
+        launch_log_handle.close()
+
     log_event(
-        f"Launched Google Chrome ({config.chrome_user_data_dir} | Default <- {detected_source_profile}) on {target_cdp_url}.",
+        f"Launched browser {Path(chrome_exe).name} ({config.chrome_user_data_dir} | {detected_source_profile} | headless={use_headless}) on {target_cdp_url}.",
         config,
     )
 
-    deadline = time.monotonic() + 15.0
+    deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
         if _is_cdp_endpoint_chrome(target_cdp_url):
             browser = await playwright_instance.chromium.connect_over_cdp(target_cdp_url, timeout=5000)
@@ -6426,11 +6771,13 @@ async def _launch_persistent_context(
                     "cdp_url": target_cdp_url,
                     "profile_directory": "Default",
                     "source_profile_directory": detected_source_profile,
+                    "profile_mode": profile_mode,
+                    "executable_path": chrome_exe,
                     "user_data_dir": str(config.chrome_user_data_dir),
                 },
             )
             log_event(
-                f"Connected over CDP ({target_cdp_url}) to {config.chrome_user_data_dir} (seeded from {detected_source_profile}).",
+                f"Connected over CDP ({target_cdp_url}) to {config.chrome_user_data_dir} ({detected_source_profile}).",
                 config,
             )
             return BrowserSession(
@@ -6440,11 +6787,19 @@ async def _launch_persistent_context(
                 profile_directory=detected_source_profile,
                 active_cdp_url=target_cdp_url,
             )
+        if chrome_proc.poll() is not None:
+            break
         await asyncio.sleep(0.4)
 
+    chrome_err_tail = ""
+    if chrome_launch_log.exists():
+        chrome_err_tail = " | ".join(
+            ln.strip() for ln in chrome_launch_log.read_text(encoding="utf-8", errors="replace").splitlines()[-6:] if ln.strip()
+        )
     err_msg = (
-        f"Chrome DevTools endpoint did not become ready at {target_cdp_url} within 15s "
-        f"(chrome_pid={chrome_proc.pid}, poll={chrome_proc.poll()}, user_data_dir={config.chrome_user_data_dir})."
+        f"Browser DevTools endpoint did not become ready at {target_cdp_url} "
+        f"(exe={chrome_exe}, pid={chrome_proc.pid}, poll={chrome_proc.poll()}, user_data_dir={config.chrome_user_data_dir})."
+        + (f" Browser log: {chrome_err_tail}" if chrome_err_tail else "")
     )
     log_event(f"ERROR: {err_msg}", config)
     raise RuntimeError(err_msg)
@@ -7820,6 +8175,14 @@ async def _sleep_with_stop_check(seconds: float, flag_path: Path) -> str:
 
 async def run_autopilot_async(config: AutopilotConfig, now_override: datetime | None = None) -> dict[str, Any]:
     """Run the resilient 5-minute Playwright async autopilot loop until run_state.flag is STOPPED."""
+    pw_node = _configure_termux_playwright_env()
+    if _is_termux_env() and not pw_node:
+        msg = (
+            "Android Termux requires Node.js for Playwright Chromium automation. "
+            "Run 'pkg install -y nodejs chromium' (or './install.sh') and try again."
+        )
+        log_event(f"FATAL: {msg}", config)
+        raise RuntimeError(msg)
     from playwright.async_api import async_playwright
 
     is_running, initial_state = ensure_running(config.run_state_path)
@@ -8229,8 +8592,28 @@ def _print_session_table(report: dict[str, Any]) -> None:
     print(f"Saved Markdown Report: {report['report_path']}\n")
 
 
+def _print_daemon_failure_tail(config: AutopilotConfig, max_lines: int = 10) -> None:
+    """Print recent diagnostic lines from autopilot.log / autopilot_daemon.log after a crash."""
+    seen: list[str] = []
+    for path in (config.logs_dir / "autopilot.log", config.daemon_log_path, config.logs_dir / "chrome_launch.log"):
+        if not path.is_file():
+            continue
+        try:
+            tail = [ln.strip() for ln in path.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:] if ln.strip()]
+            for ln in tail:
+                if ln not in seen:
+                    seen.append(ln)
+        except Exception:
+            pass
+    if seen:
+        print("--- Recent Error Details ---")
+        for ln in seen[-max_lines:]:
+            print(f"  {ln}")
+
+
 def cmd_start(config: AutopilotConfig, verify_logins: bool = False) -> int:
     """Set run_state=RUNNING, auto-approve human_gate.flag, and start daemon without duplicates."""
+    pw_node = _configure_termux_playwright_env()
     if not config.profile_path.exists():
         hint = f" --user {config.user_name}" if config.user_name else ""
         cli_setup = f".\\setup{hint}" if sys.platform.startswith("win") else f"./setup.sh{hint}"
@@ -8241,11 +8624,40 @@ def cmd_start(config: AutopilotConfig, verify_logins: bool = False) -> int:
         prof_cfg = load_json(config.profile_path)
     except Exception:
         prof_cfg = {}
-    cdp_target = str(((prof_cfg.get("chrome_profile") or {}).get("cdp_url")) or config.cdp_url)
+
+    if not config.dry_run:
+        raw_resume_ref = str(prof_cfg.get("resume_file", "resume.pdf") or "resume.pdf").strip()
+        ws_resume = Path(raw_resume_ref) if Path(raw_resume_ref).is_absolute() else (config.workspace_dir / raw_resume_ref)
+        if not ws_resume.exists():
+            hint = f" --user {config.user_name}" if config.user_name else ""
+            cli_dash = f".\\dashboard{hint}" if sys.platform.startswith("win") else f"./dashboard.sh{hint}"
+            print(f"Missing resume PDF at {ws_resume}.")
+            print(f"Pick a resume first via 'python3 autopilot.py pick-resume{hint}' or upload at http://127.0.0.1:8765/profile ({cli_dash}).")
+            return 1
+
+    if importlib.util.find_spec("playwright") is None:
+        print("Playwright package is not installed in this Python environment.")
+        fix_cmd = ".\\install" if sys.platform.startswith("win") else "./install.sh"
+        print(f"Run '{fix_cmd}' first (or use './dashboard.sh' for CRM, Tailored PDFs & Prep Drill).")
+        return 1
+
+    if _is_termux_env() and config.use_cdp and not pw_node:
+        print("Android Termux requires Node.js for Playwright Chromium automation.")
+        print("Fix: pkg install -y nodejs chromium && ./install.sh  (then re-run './start.sh').")
+        print("Note: Your Mobile CRM, Tailored PDFs & Prep Drill already work now via './dashboard.sh'.")
+        return 1
+
+    chrome_section = prof_cfg.get("chrome_profile") or {}
+    cdp_target = str(chrome_section.get("cdp_url") or config.cdp_url)
+    chosen_exe = str(chrome_section.get("executable_path") or "").strip()
     exe_cand = (
-        str(config.chrome_executable_path or "").strip()
-        if (config.chrome_executable_path and config.chrome_executable_path != CHROME_EXECUTABLE_PATH)
-        else default_chrome_executable_path()
+        chosen_exe
+        if (chosen_exe and Path(chosen_exe).exists())
+        else (
+            str(config.chrome_executable_path or "").strip()
+            if (config.chrome_executable_path and config.chrome_executable_path != CHROME_EXECUTABLE_PATH)
+            else default_chrome_executable_path()
+        )
     )
     exe_exists = bool(exe_cand and Path(exe_cand).exists())
     if config.use_cdp and not exe_exists and not _is_cdp_endpoint_chrome(cdp_target):
@@ -8313,6 +8725,7 @@ def cmd_start(config: AutopilotConfig, verify_logins: bool = False) -> int:
                 f"Autopilot exited prematurely (code {proc.returncode}). "
                 f"Check {config.logs_dir / 'autopilot.log'}."
             )
+            _print_daemon_failure_tail(config)
             return 1
         pid_info = read_pid_info(config.pid_path)
         if pid_info and is_pid_alive(pid_info["pid"]):
@@ -8332,6 +8745,7 @@ def cmd_start(config: AutopilotConfig, verify_logins: bool = False) -> int:
             f"Autopilot failed CDP/liveness check within 35s (PID {registered_pid}). "
             f"Check {config.logs_dir / 'autopilot.log'} and {config.daemon_log_path}."
         )
+        _print_daemon_failure_tail(config)
         return 1
 
     print(f"Autopilot STARTED (PID {registered_pid}, run_state=RUNNING).")
@@ -8747,35 +9161,36 @@ def _parse_ctc_values(ctc_text: str, default_lpa: float) -> tuple[str, int, floa
     m = re.search(r"(\d+(?:\.\d+)?)", raw.replace(",", ""))
     if not m:
         lpa = default_lpa
+        if lpa <= 0:
+            return "", 0, 0.0
         return f"{lpa:g} LPA", int(round(lpa * 100000)), lpa
     num = float(m.group(1))
     if "lpa" in raw.lower() or "lakh" in raw.lower() or num < 100.0:
         lpa = num
+        if lpa <= 0:
+            return "", 0, 0.0
         return f"{lpa:g} LPA", int(round(lpa * 100000)), lpa
     lpa = round(num / 100000.0, 2)
     return f"{lpa:g} LPA", int(round(num)), lpa
 
 
-def _detect_chrome_profile_info(source_user_data: Path, target_name: str, target_email: str) -> dict[str, str]:
-    """Inspect Chrome Local State info_cache and return matched profile dir, name, and email."""
-    matched_dir = detect_chrome_profile_dir(
-        source_user_data,
-        target_name=target_name,
-        target_email=target_email,
-    )
-    matched_name = target_name
-    matched_email = target_email
-    local_state = source_user_data / "Local State"
-    if local_state.exists():
-        try:
-            cache = json.loads(local_state.read_text(encoding="utf-8-sig")).get("profile", {}).get("info_cache", {})
-            meta = cache.get(matched_dir)
-            if isinstance(meta, dict):
-                matched_name = str(meta.get("name") or target_name or matched_dir).strip()
-                matched_email = str(meta.get("user_name") or target_email or "").strip()
-        except Exception:
-            pass
-    return {"profile_dir": matched_dir, "display_name": matched_name, "email": matched_email}
+def _detect_chrome_profile_info(source_user_data: Path, target_name: str, target_email: str) -> dict[str, Any]:
+    """Inspect Chrome Local State info_cache; never fabricate a detected profile when Local State is absent."""
+    profiles = list_chrome_profiles(source_user_data)
+    if not profiles:
+        return {"detected_from_local_state": False, "profile_dir": "", "display_name": "", "email": ""}
+
+    email_low = target_email.strip().lower()
+    name_low = target_name.strip().lower()
+    if email_low:
+        for p in profiles:
+            if p["email"].lower() == email_low:
+                return {"detected_from_local_state": True, **p}
+    if name_low:
+        for p in profiles:
+            if name_low in p["display_name"].lower():
+                return {"detected_from_local_state": True, **p}
+    return {"detected_from_local_state": True, "profile_dir": "", "display_name": "", "email": ""}
 
 
 def _prompt_with_default(label: str, default: str, non_interactive: bool) -> str:
@@ -8788,15 +9203,6 @@ def _prompt_with_default(label: str, default: str, non_interactive: bool) -> str
     except EOFError:
         return default
     return entered if entered else default
-
-
-def _is_termux_env() -> bool:
-    """Return True when running inside Android Termux."""
-    return (
-        bool(os.environ.get("TERMUX_VERSION"))
-        or "com.termux" in (os.environ.get("PREFIX") or "")
-        or Path("/data/data/com.termux/files/usr").exists()
-    )
 
 
 def _discover_resume_pdfs(workspace_dir: Path, max_results: int = 12) -> list[Path]:
@@ -8864,20 +9270,75 @@ def _discover_resume_pdfs(workspace_dir: Path, max_results: int = 12) -> list[Pa
     return found[:max_results]
 
 
+def _open_native_resume_file_dialog(dest_path: Path) -> Path | None:
+    """Open OS native Document / Media / File Chooser dialog (Android Termux, Windows, macOS, Linux)."""
+    if _is_termux_env() and shutil.which("termux-storage-get"):
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            subprocess.run(["termux-storage-get", str(dest_path)], check=False)
+            if dest_path.exists() and dest_path.stat().st_size > 100:
+                print(f"Loaded resume via Android Document / Media Picker -> {dest_path}")
+                return dest_path
+        except Exception as exc:
+            print(f"Android Document Picker could not complete ({exc}).")
+        return None
+    if sys.platform.startswith("win"):
+        ps_cmd = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+            "$d.Filter = 'PDF Resumes (*.pdf)|*.pdf'; "
+            "$d.Title = 'Select Your Resume PDF'; "
+            "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }"
+        )
+        try:
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=60)
+            chosen = res.stdout.strip()
+            if chosen and Path(chosen).is_file():
+                return Path(chosen)
+        except Exception:
+            pass
+        return None
+    if sys.platform == "darwin" and shutil.which("osascript"):
+        try:
+            res = subprocess.run(
+                ["osascript", "-e", 'POSIX path of (choose file of type {"pdf"} with prompt "Select your Resume PDF")'],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            chosen = res.stdout.strip()
+            if chosen and Path(chosen).is_file():
+                return Path(chosen)
+        except Exception:
+            pass
+        return None
+    for gui_tool, cmd in (
+        ("zenity", ["zenity", "--file-selection", "--title=Select Your Resume PDF", "--file-filter=PDF files | *.pdf"]),
+        ("kdialog", ["kdialog", "--getopenfilename", str(Path.home()), "*.pdf | PDF files"]),
+    ):
+        if shutil.which(gui_tool):
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                chosen = res.stdout.strip()
+                if chosen and Path(chosen).is_file():
+                    return Path(chosen)
+            except Exception:
+                pass
+    return None
+
+
 def _pick_resume_interactively(
     config: AutopilotConfig,
     candidate_resume: Path | None = None,
     non_interactive: bool = False,
 ) -> Path:
     """
-    Locate or let the user pick a resume PDF via Android Media/Document library (`termux-storage-get`),
-    scanned phone/Downloads folders, or manual file path, saving into config.workspace_dir/resume.pdf.
+    Locate or let the user pick a resume PDF via device Media/Document library (`termux-storage-get`,
+    OS file dialog, scanned Downloads/Documents), or choose blank start without any pre-existing PDF.
     """
     default_resume = config.workspace_dir / "resume.pdf"
     if candidate_resume and candidate_resume.exists():
         return candidate_resume
-    if default_resume.exists():
-        return default_resume
     if non_interactive or not (sys.stdin and sys.stdin.isatty()):
         return candidate_resume or default_resume
 
@@ -8885,21 +9346,26 @@ def _pick_resume_interactively(
     if is_termux:
         home_dir = Path(os.environ.get("HOME") or Path.home())
         if not (home_dir / "storage").exists() and shutil.which("termux-setup-storage"):
-            print("Requesting Android storage permission so Downloads / Documents can be scanned...")
+            print("Requesting Android storage permission so Downloads / Documents / Media can be scanned...")
             try:
                 subprocess.run(["termux-setup-storage"], check=False, timeout=20)
                 time.sleep(1.5)
             except Exception:
                 pass
 
-    pdfs = _discover_resume_pdfs(config.workspace_dir)
-    has_doc_picker = bool(shutil.which("termux-storage-get"))
+    pdfs = [p for p in _discover_resume_pdfs(config.workspace_dir) if p.resolve() != default_resume.resolve()] if default_resume.exists() else _discover_resume_pdfs(config.workspace_dir)
+    has_termux_picker = is_termux and bool(shutil.which("termux-storage-get"))
+    has_native_picker = has_termux_picker or sys.platform.startswith("win") or sys.platform == "darwin" or bool(shutil.which("zenity") or shutil.which("kdialog"))
 
     print("\n--- Choose Your Resume PDF ---")
-    if is_termux and has_doc_picker:
-        print("  [M] Open Android Document / Media Library Picker (recommended)")
+    if default_resume.exists():
+        kb_cur = max(1, int(default_resume.stat().st_size // 1024))
+        print(f"  [K] Keep existing workspace resume.pdf ({kb_cur} KB)")
+    if has_native_picker:
+        lbl_picker = "Android Media / Document Library Picker" if is_termux else "Device File / Documents Picker"
+        print(f"  [M] Open {lbl_picker} (recommended)")
     elif is_termux:
-        print("  [Tip] Install Termux:API (F-Droid) + 'pkg install termux-api' for native Media/Document picker,")
+        print("  [Tip] Install Termux:API (F-Droid) + 'pkg install -y termux-api' for native Media/Document picker,")
         print("        or pick directly in Android Chrome at http://127.0.0.1:8765/profile after setup.")
 
     for idx, pdf_path in enumerate(pdfs, start=1):
@@ -8911,33 +9377,39 @@ def _pick_resume_interactively(
             loc_lbl = ""
         print(f"  [{idx}] {pdf_path.name} ({loc_lbl}, {kb} KB)")
 
-    if not pdfs:
+    if not pdfs and not default_resume.exists():
         print("  (No PDF files detected automatically in Downloads / Documents.)")
+    print("  [0] Start blank from scratch (no resume PDF yet — enter details manually / upload later)")
 
-    prompt_hint = "Pick number"
-    if is_termux and has_doc_picker:
-        prompt_hint += ", 'M' for Media Picker"
-    prompt_hint += ", paste PDF path, or press Enter to upload via browser later"
+    opts_hint: list[str] = []
+    if default_resume.exists():
+        opts_hint.append("'K' to keep")
+    if has_native_picker:
+        opts_hint.append("'M' for Media/File Picker")
+    if pdfs:
+        opts_hint.append("number")
+    opts_hint.append("'0' for blank start")
+    prompt_text = f"Choose {', '.join(opts_hint)}, or paste PDF path"
 
     try:
-        choice = input(f"{prompt_hint}: ").strip()
+        choice = input(f"{prompt_text}: ").strip()
     except EOFError:
-        return default_resume
+        return config.workspace_dir / "__BLANK_NO_RESUME__"
 
     if not choice:
-        return default_resume
+        if has_termux_picker and not default_resume.exists():
+            picked = _open_native_resume_file_dialog(default_resume)
+            return picked if picked else (config.workspace_dir / "__BLANK_NO_RESUME__")
+        return default_resume if default_resume.exists() else (config.workspace_dir / "__BLANK_NO_RESUME__")
 
-    if choice.lower() == "m" and is_termux and has_doc_picker:
-        config.workspace_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            subprocess.run(["termux-storage-get", str(default_resume)], check=False)
-            if default_resume.exists() and default_resume.stat().st_size > 100:
-                print(f"Loaded resume via Android Document Picker -> {default_resume}")
-                return default_resume
-        except Exception as exc:
-            print(f"Android Document Picker could not complete ({exc}).")
+    low = choice.lower()
+    if low == "k" and default_resume.exists():
         return default_resume
-
+    if low == "0":
+        return config.workspace_dir / "__BLANK_NO_RESUME__"
+    if low == "m" and has_native_picker:
+        picked = _open_native_resume_file_dialog(default_resume)
+        return picked if picked else (config.workspace_dir / "__BLANK_NO_RESUME__")
     if choice.isdigit():
         pick_idx = int(choice) - 1
         if 0 <= pick_idx < len(pdfs):
@@ -9062,25 +9534,164 @@ def _build_fresh_profile_template(base_dir: Path) -> dict[str, Any]:
     }
 
 
+def _reset_workspace_for_fresh_start(config: AutopilotConfig) -> None:
+    """Clear previous user artifacts inside config.workspace_dir so a fresh user starts from scratch."""
+    for fname in (
+        "candidate_profile.json",
+        "applied_jobs.json",
+        "resume.pdf",
+        "run_state.flag",
+        "human_gate.flag",
+        "autopilot.pid",
+    ):
+        fp = config.workspace_dir / fname
+        if fp.exists():
+            fp.unlink(missing_ok=True)
+    for dpath in (config.chrome_user_data_dir, config.logs_dir, config.applications_dir):
+        if dpath.exists():
+            shutil.rmtree(dpath, ignore_errors=True)
+
+
+def _select_browser_and_profile_interactively(
+    config: AutopilotConfig,
+    user_name: str,
+    user_email: str,
+    non_interactive: bool,
+) -> dict[str, str]:
+    """
+    Let every user choose which browser executable to launch AND choose either a brand-new
+    blank browser profile from scratch OR one of their own detected local Chrome profiles.
+    Never leaks another user's identity when no matching Local State exists.
+    """
+    browsers = detect_available_browsers()
+    chosen_browser_name = browsers[0]["name"] if browsers else ""
+    chosen_exe = browsers[0]["executable_path"] if browsers else ""
+    chosen_ud_dir = browsers[0]["user_data_dir"] if browsers else str(config.source_chrome_user_data_dir)
+    chosen_mode = "fresh"
+    chosen_prof_dir = ""
+    chrome_display = ""
+    chrome_email = user_email
+
+    is_interactive = (not non_interactive) and bool(sys.stdin and sys.stdin.isatty())
+    if not is_interactive:
+        # Never inherit an unrelated PC profile silently in non-interactive setups unless exact match exists
+        det = _detect_chrome_profile_info(Path(chosen_ud_dir), user_name, user_email) if chosen_ud_dir else {}
+        if det.get("profile_dir") and det.get("email", "").lower() == user_email.strip().lower() and user_email.strip():
+            chosen_mode = "clone_existing"
+            chosen_prof_dir = str(det["profile_dir"])
+            chrome_display = str(det.get("display_name") or "")
+            chrome_email = str(det.get("email") or user_email)
+        return {
+            "browser_name": chosen_browser_name,
+            "executable_path": chosen_exe,
+            "user_data_dir": chosen_ud_dir,
+            "profile_directory": chosen_prof_dir,
+            "profile_mode": chosen_mode,
+            "display_name": chrome_display,
+            "email": chrome_email,
+            "cdp_url": config.cdp_url,
+        }
+
+    print("\n--- Choose Browser for Automation ---")
+    if browsers:
+        for i, br in enumerate(browsers, start=1):
+            print(f"  [{i}] {br['name']} ({br['executable_path']})")
+    else:
+        print("  (No desktop Chrome/Chromium binary found automatically on this device.)")
+    print("  [C] Enter custom Chrome / Chromium executable path")
+    print("  [S] Skip browser config for now (CRM, Tailored PDFs, Prep Drill & remote CDP mode)")
+
+    default_b_choice = "1" if browsers else "S"
+    b_choice = _prompt_with_default("Choose browser option", default_b_choice, False).strip()
+    if b_choice.lower() == "s":
+        return {
+            "browser_name": "",
+            "executable_path": "",
+            "user_data_dir": "",
+            "profile_directory": "",
+            "profile_mode": "fresh",
+            "display_name": "",
+            "email": user_email,
+            "cdp_url": config.cdp_url,
+        }
+    if b_choice.lower() == "c":
+        custom_path = _prompt_with_default("Full path to Chrome / Chromium executable", "", False).strip('"').strip("'")
+        chosen_exe = custom_path
+        chosen_browser_name = Path(custom_path).stem or "Custom Browser"
+        chosen_ud_dir = ""
+    elif b_choice.isdigit() and 1 <= int(b_choice) <= len(browsers):
+        picked = browsers[int(b_choice) - 1]
+        chosen_browser_name = picked["name"]
+        chosen_exe = picked["executable_path"]
+        chosen_ud_dir = picked["user_data_dir"]
+
+    print("\n--- Choose Browser Profile ---")
+    print("  [0] Start FRESH Blank Browser Profile from Scratch (clean empty session — sign in to your own Google/job sites)")
+    local_profiles = list_chrome_profiles(Path(chosen_ud_dir)) if chosen_ud_dir else []
+    for i, lp in enumerate(local_profiles, start=1):
+        mail_txt = f" ({lp['email']})" if lp["email"] else ""
+        print(f"  [{i}] {lp['profile_dir']} — {lp['display_name']}{mail_txt}")
+    if not local_profiles:
+        print("  (No existing local browser profiles found on this device — using Fresh Blank Profile.)")
+
+    p_choice = _prompt_with_default("Choose profile [0 for fresh blank]", "0", False).strip()
+    if p_choice.isdigit() and 1 <= int(p_choice) <= len(local_profiles):
+        sel = local_profiles[int(p_choice) - 1]
+        chosen_mode = "clone_existing"
+        chosen_prof_dir = sel["profile_dir"]
+        chrome_display = sel["display_name"]
+        chrome_email = sel["email"] or user_email
+    else:
+        chosen_mode = "fresh"
+        chosen_prof_dir = ""
+        chrome_display = _prompt_with_default("Browser Profile Label (optional, e.g. Personal)", "", False)
+        chrome_email = _prompt_with_default("Your Google / Job Portal Email (optional)", user_email, False)
+
+    return {
+        "browser_name": chosen_browser_name,
+        "executable_path": chosen_exe,
+        "user_data_dir": chosen_ud_dir,
+        "profile_directory": chosen_prof_dir,
+        "profile_mode": chosen_mode,
+        "display_name": chrome_display,
+        "email": chrome_email,
+        "cdp_url": config.cdp_url,
+    }
+
+
 def cmd_setup(
     config: AutopilotConfig,
     resume_arg: str = "",
     non_interactive: bool = False,
+    fresh: bool = False,
 ) -> int:
     """
-    Interactive onboarding wizard: locates/picks resume.pdf (including Android Document/Media library),
-    parses user details, configures Chrome profile, and saves everything cleanly inside config.workspace_dir.
+    Interactive onboarding wizard: optionally resets workspace from scratch, lets any user pick their
+    own resume PDF + browser app + fresh or existing profile, and saves everything cleanly inside config.workspace_dir.
     """
     config.workspace_dir.mkdir(parents=True, exist_ok=True)
     ws_label = f"user '{config.user_name}' ({config.workspace_dir})" if config.user_name else str(config.workspace_dir)
     print(f"=== Job Application Autopilot Setup [{ws_label}] ===")
 
-    # Resolve source resume.pdf strictly inside this running workspace unless explicitly passed
+    has_existing_ws = any(
+        p.exists()
+        for p in (config.profile_path, config.workspace_dir / "resume.pdf", config.chrome_user_data_dir)
+    )
+    if fresh:
+        _reset_workspace_for_fresh_start(config)
+        print(f"Cleared previous workspace data in {config.workspace_dir} (starting fresh from scratch).")
+    elif has_existing_ws and not non_interactive and (sys.stdin and sys.stdin.isatty()):
+        print(f"\nExisting setup files detected in {config.workspace_dir}.")
+        print("  [1] Start FRESH from scratch (clear old profile, job history & browser session; choose your own data)")
+        print("  [2] Update existing workspace settings cleanly")
+        ws_mode = _prompt_with_default("Choose [1/2]", "2", False)
+        if ws_mode.strip() == "1":
+            _reset_workspace_for_fresh_start(config)
+            print(f"Cleared previous workspace data in {config.workspace_dir}.")
+
     default_resume = config.workspace_dir / "resume.pdf"
     if resume_arg:
         candidate_resume = Path(resume_arg).expanduser()
-    elif default_resume.exists():
-        candidate_resume = default_resume
     else:
         candidate_resume = _pick_resume_interactively(
             config,
@@ -9089,32 +9700,52 @@ def cmd_setup(
         )
 
     parsed: dict[str, Any] = {}
-    if candidate_resume.exists():
+    if candidate_resume.name != "__BLANK_NO_RESUME__" and candidate_resume.exists():
         if candidate_resume.resolve() != default_resume.resolve():
             shutil.copy2(candidate_resume, default_resume)
         parsed = _parse_resume_pdf_for_setup(default_resume)
         print(f"Parsed resume: {default_resume} ({len(parsed.get('skills', []))} skills detected)")
     else:
-        print(f"Note: No resume.pdf found at {candidate_resume}; starting from blank inputs (place resume.pdf in {config.workspace_dir} before running).")
+        print(
+            f"Starting without a resume PDF yet — enter details below cleanly "
+            f"(upload resume.pdf anytime via Media Picker or http://127.0.0.1:8765/profile)."
+        )
 
-    name = _prompt_with_default("Full Name", str(parsed.get("name") or "Candidate"), non_interactive)
+    is_interactive = (not non_interactive) and bool(sys.stdin and sys.stdin.isatty())
+    name = _prompt_with_default(
+        "Full Name",
+        str(parsed.get("name") or ("" if is_interactive else "Candidate")),
+        non_interactive,
+    ) or "Candidate"
     name_parts = name.split()
     first_name = name_parts[0] if name_parts else name
     last_name = " ".join(name_parts[1:]) if len(name_parts) > 1 else ""
-    email = _prompt_with_default("Email (portal & Gmail tracker)", str(parsed.get("email") or ""), non_interactive)
+    email = _prompt_with_default("Email (portal logins & Gmail tracker)", str(parsed.get("email") or ""), non_interactive)
     phone = _prompt_with_default("Phone Number", str(parsed.get("phone") or ""), non_interactive)
-    city = _prompt_with_default("Current City", str(parsed.get("city") or "Bengaluru"), non_interactive)
-    targets_raw = _prompt_with_default("Target Cities (comma-separated)", city or "Bengaluru, Chennai", non_interactive)
-    target_locations = [c.strip() for c in targets_raw.split(",") if c.strip()] or [city or "Bengaluru"]
-    headline = _prompt_with_default("Target Role / Headline", str(parsed.get("headline") or "Specialist"), non_interactive)
+    city = _prompt_with_default(
+        "Current City (e.g. Bengaluru, Mumbai, London)",
+        str(parsed.get("city") or ("" if is_interactive else "Bengaluru")),
+        non_interactive,
+    )
+    targets_raw = _prompt_with_default(
+        "Target Cities (comma-separated)",
+        city or ("" if is_interactive else "Bengaluru, Chennai"),
+        non_interactive,
+    )
+    target_locations = [c.strip() for c in targets_raw.split(",") if c.strip()] or ([city] if city else ([] if is_interactive else ["Bengaluru"]))
+    headline = _prompt_with_default(
+        "Target Role / Headline (e.g. Full Stack Developer, Nurse, Accountant)",
+        str(parsed.get("headline") or ("" if is_interactive else "Specialist")),
+        non_interactive,
+    ) or "Specialist"
     domain = _prompt_with_default("Profession Domain (e.g. IT, Healthcare, Finance, HR, Sales)", str(parsed.get("domain") or "General"), non_interactive)
-    years_raw = _prompt_with_default("Years of Experience", str(parsed.get("years_of_experience") or 3), non_interactive)
+    years_raw = _prompt_with_default("Years of Experience", str(parsed.get("years_of_experience") or ("0" if not parsed and is_interactive else "3")), non_interactive)
     try:
         years_exp = int(round(float(re.search(r"\d+(?:\.\d+)?", years_raw).group(0)))) if re.search(r"\d", years_raw) else 3
     except Exception:
         years_exp = 3
 
-    default_skills = ", ".join(parsed.get("skills") or ([headline] if headline else ["Communication", "Operations"]))
+    default_skills = ", ".join(parsed.get("skills") or ([headline] if headline and not is_interactive else []))
     skills_raw = _prompt_with_default("Core Skills (comma-separated)", default_skills, non_interactive)
     skills = [s.strip() for s in skills_raw.split(",") if s.strip()] or [headline]
 
@@ -9124,17 +9755,31 @@ def cmd_setup(
     projects_list = [p.strip() for p in projects_raw.split(",") if p.strip()]
 
     notice_period = _prompt_with_default("Notice Period", "Immediate / 15-30 days negotiable", non_interactive)
-    curr_ctc_raw = _prompt_with_default("Current CTC (e.g. 6 LPA)", "6 LPA", non_interactive)
-    exp_ctc_raw = _prompt_with_default("Expected CTC (e.g. 8 LPA)", "8 LPA", non_interactive)
-    floor_ctc_raw = _prompt_with_default("Min Acceptable CTC Floor (LPA)", "6.5", non_interactive)
-    curr_label, curr_num, curr_lpa = _parse_ctc_values(curr_ctc_raw, 6.0)
-    exp_label, exp_num, exp_lpa = _parse_ctc_values(exp_ctc_raw, 8.0)
-    _, _, floor_lpa = _parse_ctc_values(floor_ctc_raw, 6.5)
+    curr_ctc_raw = _prompt_with_default(
+        "Current Salary / CTC (e.g. 6 LPA, optional)",
+        "" if is_interactive else "6 LPA",
+        non_interactive,
+    )
+    exp_ctc_raw = _prompt_with_default(
+        "Expected Salary / CTC (e.g. 8 LPA, optional)",
+        "" if is_interactive else "8 LPA",
+        non_interactive,
+    )
+    floor_ctc_raw = _prompt_with_default(
+        "Min Acceptable CTC Floor in LPA (0 = no floor)",
+        "0" if is_interactive else "6.5",
+        non_interactive,
+    )
+    curr_label, curr_num, curr_lpa = _parse_ctc_values(curr_ctc_raw, 0.0 if is_interactive else 6.0)
+    exp_label, exp_num, exp_lpa = _parse_ctc_values(exp_ctc_raw, 0.0 if is_interactive else 8.0)
+    _, _, floor_lpa = _parse_ctc_values(floor_ctc_raw, 0.0 if is_interactive else 6.5)
 
-    chrome_detected = _detect_chrome_profile_info(config.source_chrome_user_data_dir, name, email)
-    print(f"Detected Chrome profile folder: {chrome_detected['profile_dir']} ({chrome_detected['email'] or chrome_detected['display_name']})")
-    chrome_name = _prompt_with_default("Chrome Profile Display Name", chrome_detected["display_name"] or name, non_interactive)
-    chrome_email = _prompt_with_default("Chrome Google Email", chrome_detected["email"] or email, non_interactive)
+    chrome_profile_cfg = _select_browser_and_profile_interactively(
+        config=config,
+        user_name=name,
+        user_email=email,
+        non_interactive=non_interactive,
+    )
 
     profile = _build_fresh_profile_template(config.base_dir)
     profile.update(
@@ -9168,6 +9813,11 @@ def cmd_setup(
         }
     )
     sa = dict(profile.get("screening_answers") or {})
+    exp_range_str = (
+        f"{exp_lpa:g} LPA - {max(exp_lpa, exp_lpa + 1.5):g} LPA negotiable"
+        if exp_lpa > 0
+        else "Negotiable"
+    )
     sa.update(
         {
             "notice_period": notice_period,
@@ -9178,7 +9828,7 @@ def cmd_setup(
             "expected_ctc": exp_label,
             "expected_ctc_numeric": exp_num,
             "expected_ctc_lpa": exp_lpa,
-            "expected_ctc_range": f"{exp_lpa:g} LPA - {max(exp_lpa, exp_lpa + 1.5):g} LPA negotiable",
+            "expected_ctc_range": exp_range_str,
             "min_acceptable_ctc_lpa": floor_lpa,
             "total_experience_years": years_exp,
             "relevant_experience_years": years_exp,
@@ -9206,13 +9856,9 @@ def cmd_setup(
         "company_cooldown_days": cooldown_days,
     }
     profile["preferences"]["min_acceptable_ctc_lpa"] = floor_lpa
-    profile["preferences"]["expected_ctc_range"] = sa["expected_ctc_range"]
+    profile["preferences"]["expected_ctc_range"] = exp_range_str
     profile["preferences"]["min_experience_filter_years"] = max(0, years_exp)
-    profile["chrome_profile"] = {
-        "display_name": chrome_name,
-        "email": chrome_email,
-        "cdp_url": config.cdp_url,
-    }
+    profile["chrome_profile"] = chrome_profile_cfg
 
     save_json(config.profile_path, profile)
     if not config.applied_jobs_path.exists():
@@ -9268,9 +9914,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     _add_workspace_flags(parser, suppress_default=False)
     sub = parser.add_subparsers(dest="command")
 
-    setup_p = sub.add_parser("setup", help="Interactive onboarding wizard seeded from resume.pdf.")
+    setup_p = sub.add_parser("setup", help="Interactive onboarding wizard seeded from your chosen resume.pdf.")
     setup_p.add_argument("--resume", default="", help="Path to source resume PDF file.")
     setup_p.add_argument("--non-interactive", action="store_true", help="Accept parsed resume & detected defaults without prompts.")
+    setup_p.add_argument("--fresh", action="store_true", help="Clear existing workspace profile, resume, history & browser data before setup.")
     _add_workspace_flags(setup_p, suppress_default=True)
 
     pick_p = sub.add_parser("pick-resume", help="Choose a resume PDF from phone storage / Downloads / Media Library.")
@@ -9314,6 +9961,7 @@ def main() -> None:
                 cfg,
                 resume_arg=str(getattr(args, "resume", "") or ""),
                 non_interactive=bool(getattr(args, "non_interactive", False)),
+                fresh=bool(getattr(args, "fresh", False)),
             )
         )
     if args.command == "pick-resume":

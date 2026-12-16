@@ -24,10 +24,10 @@ pkg update -y && pkg upgrade -y && pkg install -y git && git clone https://githu
 ```
 
 > **What this single command does automatically (no separate manual package commands needed):**
-> - Installs `git`, `python`, `python-pip`, `python-pillow`, image/PDF libraries, and Android storage support (`termux-api`).
-> - Installs Termux **Chromium** (`x11-repo`, `tur-repo`, `chromium`) so your phone can run browser tasks (`~800 MB` download, takes a few minutes on mobile data/Wi-Fi).
+> - Installs `git`, `python`, `python-pip`, `python-pillow`, **`nodejs`** (required by Playwright on Android), image/PDF libraries, and Android storage support (`termux-api`).
+> - Installs Termux **Chromium** (`x11-repo`, `tur-repo`, `chromium`) and automatically links Chromium + `PLAYWRIGHT_NODEJS_PATH` so `./start.sh` works reliably in Termux without X11 errors (`~800 MB` browser download; pass `--crm-only` to skip browser automation).
 > - Asks Android storage permission (`termux-setup-storage` — tap **Allow** when Android pops up the permission box).
-> - Automatically scans your Downloads/Documents and opens the **Resume Picker**, then creates **your own blank `candidate_profile.json`** strictly inside this `application` folder (nobody else's profile or resume is included).
+> - Automatically opens the **Resume Picker** (Media/Downloads), **Browser & Fresh Profile Selector** (`[0]` blank profile from scratch), and creates **your own blank `candidate_profile.json`** strictly inside this `application` folder (nobody else's profile, email, or resume is shown or prefilled).
 
 ### Fast Lightweight Mode (~30 Seconds, No Large Chromium Download)
 If you only want **tailored resumes (`tailored_resume.pdf`), cover letters (`cover.pdf`), 1-page interview `prep_brief.md` Q&As, and the mobile CRM** right now (skipping the `~800 MB` Chromium download):
@@ -54,15 +54,14 @@ You NEVER have to manually guess paths with `cp` anymore. Pick whichever way fee
 
 ## Step 4: How Setup Questions Work (Beginner Guide)
 
-When `./install.sh` finishes installing dependencies, `./setup.sh` asks a few plain questions. Brackets like `[Full Name]` show the **auto-detected answer from your resume**—simply press **Enter** to keep it, or type a new value:
+When `./install.sh` finishes installing dependencies, `./setup.sh` runs interactively (pass `--fresh` anytime to wipe previous test/setup files in the workspace and start 100% from scratch):
 
-1. **Full Name / Email / Phone**: Your contact info for applications & Gmail confirmation checks.
-2. **Current City & Target Cities**: Cities where you want jobs (comma-separated, e.g., `Bengaluru, Chennai, Hyderabad`).
-3. **Target Role & Industry Domain**: Works for **any field** (`IT / Software`, `Healthcare`, `Finance`, `HR`, `Sales`, `Engineering`, etc.).
-4. **Notice Period / Current & Expected Salary / Min Floor**: Used only for portal screening questions and skipping below-floor offers.
-5. **Blocked Companies / Keywords (optional)**: Agencies or keywords (e.g., `unpaid`, `night shift`) you want automatically skipped (`Press Enter` to leave blank).
+1. **Fresh Start vs Existing Files**: If old test files exist in the folder, pick **`[1] Start FRESH from scratch`** so no earlier data remains.
+2. **Choose Resume PDF (`[M]` Media Picker / `[1]..` Downloads / `[0]` Blank)**: Pick your resume from Android Media/Files, or `[0]` to start blank and upload later via Chrome. Brackets like `[Full Name]` only prefill from **your own** selected PDF—nothing foreign is shown when starting from scratch.
+3. **Full Name / Email / Phone / Cities / Domain / CTC / Exclusions**: Works for **any field** (`IT / Software`, `Healthcare`, `Finance`, `HR`, `Sales`, `Engineering`, etc.). Leave optional salary/exclusions empty if not needed.
+4. **Choose Browser & Fresh Blank Profile**: Pick Termux **Chromium** (or Chrome / Custom path) and select **`[0] Start FRESH Blank Browser Profile from Scratch`** so you sign into only your own Google, LinkedIn, Naukri, and Indeed accounts inside this project.
 
-*(Prefer not to answer in terminal? Run `./setup.sh --non-interactive`, start `./dashboard.sh`, and edit everything comfortably in Android Chrome at `http://127.0.0.1:8765/profile`.)*
+*(Prefer picking visually? Run `./setup.sh --non-interactive` or press Enter, start `./dashboard.sh`, and upload your resume + choose browser settings in Android Chrome at `http://127.0.0.1:8765/profile`.)*
 
 ---
 
@@ -79,9 +78,9 @@ Open **`http://127.0.0.1:8765`** in **Android Chrome** to:
 - Tap **Block Company** or update pipeline stages (`Applied` -> `Assessment` -> `HR Call` -> `Tech Round` -> `Offer`).
 
 ### 2. Start / Check / Stop Background Scanning
-In a second Termux session (swipe from the left edge of Termux -> **New Session**):
+In a second Termux session (swipe from the left edge of Termux -> **New Session** — always use forward slash `./`, NOT Windows `.\`):
 ```sh
-./start.sh     # Starts 5-minute scanning loop (if Chromium is installed or remote CDP set)
+./start.sh     # Starts 5-minute scanning loop (uses native Termux Node.js + Chromium)
 ./status.sh    # Shows live status, remaining quotas & recent logs
 ./stop.sh      # Stops cleanly and saves logs/last_session_report.md
 ```

@@ -22,6 +22,7 @@ import json
 from pathlib import Path
 import re
 import secrets
+import shutil
 import socket
 import sys
 import threading
@@ -132,28 +133,19 @@ def _safe_rel_artifact(path_val: str, workspace_dir: Path) -> str:
         return ""
 
 
-def _list_chrome_profiles(config: autopilot.AutopilotConfig) -> list[dict[str, str]]:
-    """List Google Chrome profiles discovered inside Chrome User Data Local State."""
-    local_state = config.source_chrome_user_data_dir / "Local State"
-    out: list[dict[str, str]] = []
-    if not local_state.exists():
-        return out
-    try:
-        cache = json.loads(local_state.read_text(encoding="utf-8-sig")).get("profile", {}).get("info_cache", {})
-        if isinstance(cache, dict):
-            for prof_dir, meta in cache.items():
-                if not isinstance(meta, dict):
-                    continue
-                out.append(
-                    {
-                        "dir": str(prof_dir),
-                        "name": str(meta.get("name") or prof_dir).strip(),
-                        "email": str(meta.get("user_name") or "").strip(),
-                    }
-                )
-    except Exception:
-        pass
-    return out
+def _list_chrome_profiles(config: autopilot.AutopilotConfig, profile: dict[str, Any] | None = None) -> list[dict[str, str]]:
+    """List browser profiles found inside Local State for this device (never fabricates foreign entries)."""
+    chrome_cfg = (profile or {}).get("chrome_profile") or {}
+    custom_ud = str(chrome_cfg.get("user_data_dir") or "").strip()
+    target_ud = Path(custom_ud).expanduser() if (custom_ud and Path(custom_ud).exists()) else config.source_chrome_user_data_dir
+    return [
+        {
+            "dir": p["profile_dir"],
+            "name": p["display_name"],
+            "email": p["email"],
+        }
+        for p in autopilot.list_chrome_profiles(target_ud)
+    ]
 
 
 def _extract_uploaded_pdf(headers: Any, body: bytes) -> bytes:
@@ -368,8 +360,28 @@ def save_profile_from_editor(
             }
 
         chrome_cfg = dict(prof.get("chrome_profile") or {})
-        chrome_cfg["display_name"] = str(payload.get("chrome_display_name") or chrome_cfg.get("display_name") or name).strip()
-        chrome_cfg["email"] = str(payload.get("chrome_email") or chrome_cfg.get("email") or email).strip()
+        chrome_mode = str(payload.get("chrome_profile_mode") or chrome_cfg.get("profile_mode") or "fresh").strip().lower()
+        if chrome_mode not in {"fresh", "clone_existing", "auto"}:
+            chrome_mode = "fresh"
+        if "chrome_browser_name" in payload:
+            chrome_cfg["browser_name"] = str(payload.get("chrome_browser_name") or "").strip()
+        if "chrome_executable_path" in payload:
+            chrome_cfg["executable_path"] = str(payload.get("chrome_executable_path") or "").strip()
+        if "chrome_user_data_dir" in payload:
+            chrome_cfg["user_data_dir"] = str(payload.get("chrome_user_data_dir") or "").strip()
+        chrome_cfg["profile_mode"] = chrome_mode
+        if "chrome_profile_directory" in payload:
+            chrome_cfg["profile_directory"] = str(payload.get("chrome_profile_directory") or "").strip() if chrome_mode != "fresh" else ""
+        elif chrome_mode == "fresh":
+            chrome_cfg["profile_directory"] = ""
+        if "chrome_display_name" in payload:
+            chrome_cfg["display_name"] = str(payload.get("chrome_display_name") or "").strip()
+        elif not chrome_cfg.get("display_name") and chrome_mode != "fresh":
+            chrome_cfg["display_name"] = name
+        if "chrome_email" in payload:
+            chrome_cfg["email"] = str(payload.get("chrome_email") or "").strip()
+        elif not chrome_cfg.get("email"):
+            chrome_cfg["email"] = email
         chrome_cfg["cdp_url"] = str(chrome_cfg.get("cdp_url") or config.cdp_url)
         prof["chrome_profile"] = chrome_cfg
 
@@ -636,10 +648,16 @@ def load_dashboard_state(config: autopilot.AutopilotConfig) -> dict[str, Any]:
         "company_cooldown_days": int(excl_cfg.get("company_cooldown_days", 30) or 0),
     }
     analytics = compute_conversion_analytics(applied_data, profile)
-    chrome_label = (
-        str(cdp_info.get("source_profile_directory") or "")
-        or str(chrome_cfg.get("email") or chrome_cfg.get("display_name") or "Not configured")
-    )
+    bname = str(chrome_cfg.get("browser_name") or "Chrome")
+    if str(chrome_cfg.get("profile_mode") or "").lower() == "fresh":
+        c_mail = str(chrome_cfg.get("email") or "")
+        chrome_label = f"{bname} (Fresh: {c_mail})" if c_mail else f"{bname} (Fresh Blank Profile)"
+    else:
+        chrome_label = (
+            str(cdp_info.get("source_profile_directory") or "")
+            or str(chrome_cfg.get("profile_directory") or "")
+            or str(chrome_cfg.get("email") or chrome_cfg.get("display_name") or "Fresh Blank Profile")
+        )
 
     return {
         "workspace_dir": str(config.workspace_dir),
@@ -650,7 +668,8 @@ def load_dashboard_state(config: autopilot.AutopilotConfig) -> dict[str, Any]:
         "daemon_pid": pid,
         "daemon_alive": alive,
         "chrome_profile_label": chrome_label,
-        "chrome_profiles": _list_chrome_profiles(config),
+        "browsers": autopilot.detect_available_browsers(),
+        "chrome_profiles": _list_chrome_profiles(config, profile),
         "human_gate": human_gate,
         "summary_counts": summary_counts,
         "daily_quota": daily_quota,
@@ -690,10 +709,39 @@ def load_dashboard_state(config: autopilot.AutopilotConfig) -> dict[str, Any]:
             "exclusions": exclusions_clean,
             "search_keywords": (profile.get("search_config") or {}).get("keywords", []),
             "company_career_pages": (profile.get("search_config") or {}).get("company_career_pages", []),
+            "chrome_browser_name": chrome_cfg.get("browser_name", ""),
+            "chrome_executable_path": chrome_cfg.get("executable_path", ""),
+            "chrome_user_data_dir": chrome_cfg.get("user_data_dir", ""),
+            "chrome_profile_mode": chrome_cfg.get("profile_mode", "fresh"),
+            "chrome_profile_directory": chrome_cfg.get("profile_directory", ""),
             "chrome_display_name": chrome_cfg.get("display_name", ""),
             "chrome_email": chrome_cfg.get("email", ""),
         },
     }
+
+
+def reset_workspace_browser_profile(
+    config: autopilot.AutopilotConfig,
+    lock: threading.Lock,
+) -> dict[str, Any]:
+    """Reset chrome_profile_data inside config.workspace_dir only so this workspace starts blank."""
+    with lock:
+        if config.chrome_user_data_dir.exists():
+            shutil.rmtree(config.chrome_user_data_dir, ignore_errors=True)
+        config.active_cdp_path.unlink(missing_ok=True)
+        if config.profile_path.exists():
+            prof = autopilot.load_json(config.profile_path)
+            chrome_cfg = dict(prof.get("chrome_profile") or {})
+            chrome_cfg["profile_mode"] = "fresh"
+            chrome_cfg["profile_directory"] = ""
+            chrome_cfg["display_name"] = ""
+            chrome_cfg["email"] = ""
+            prof["chrome_profile"] = chrome_cfg
+            autopilot.save_json(config.profile_path, prof)
+        return {
+            "ok": True,
+            "message": f"Cleared saved browser cookies/profile in {config.workspace_dir}. Next Start launches a fresh blank browser.",
+        }
 
 
 def update_pipeline_entry(
@@ -912,7 +960,9 @@ _SHARED_CSS = """
   .warn { color: var(--warn); border-color: rgba(245,158,11,0.4); }
   main { padding: 16px 20px 84px; max-width: 1440px; width: 100%; margin: 0 auto; display: grid; gap: 16px; }
   .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 12px; min-width: 0; }
+  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; min-width: 0; }
   .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; min-width: 0; }
+  .crm-scroll { overflow-x: auto; max-height: 680px; width: 100%; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; min-width: 0; max-width: 100%; }
   .card h2 { margin: 0 0 10px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
   .metric { font-size: 21px; font-weight: 700; word-break: break-word; }
@@ -952,12 +1002,13 @@ _SHARED_CSS = """
     h1 { font-size: 16.5px; }
     nav.top-nav { gap: 6px; }
     nav.top-nav a { padding: 8px 10px; font-size: 12.5px; min-height: 40px; flex: 1 1 auto; justify-content: center; }
-    header .controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; width: 100%; }
-    header .controls .pill { grid-column: span 2; }
+    header .controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; width: 100%; }
+    header .controls .pill { grid-column: 1 / -1; justify-content: flex-start; }
     main { padding: 10px 10px 92px; gap: 12px; }
-    .grid-4, .grid-2 { grid-template-columns: 1fr; }
+    .grid-4, .grid-3, .grid-2 { grid-template-columns: 1fr; }
+    .crm-scroll { overflow-x: visible; max-height: none; }
     button, select, input, textarea { font-size: 16px; min-height: 46px; width: 100%; }
-    .btn-row button, .tabs button, .controls button { width: auto; flex: 1 1 130px; }
+    .btn-row button, .tabs button, .controls button { width: auto; flex: 1 1 calc(50% - 6px); min-width: 0; }
     .crm-table thead { display: none; }
     .crm-table, .crm-table tbody, .crm-table tr, .crm-table td { display: block; width: 100%; min-width: 0; }
     .crm-table tr { background: var(--card-alt); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; }
@@ -1060,11 +1111,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
     <div id="panel-crm">
       <div class="controls">
-        <input id="search-box" type="text" placeholder="Search company, role, location..." oninput="renderCrm()" style="min-width:220px" />
+        <input id="search-box" type="text" placeholder="Search company, role, location..." oninput="renderCrm()" style="min-width:0; flex:1 1 200px" />
         <select id="stage-filter" onchange="renderCrm()"><option value="">All Stages</option></select>
         <span class="sub" id="crm-count"></span>
       </div>
-      <div style="overflow-x:auto; max-height:680px;">
+      <div class="crm-scroll">
         <table class="crm-table">
           <thead>
             <tr>
@@ -1410,7 +1461,7 @@ _PROFILE_EDITOR_HTML = """<!DOCTYPE html>
   </section>
 
   <section class="card">
-    <h2>2. Personal, Industry Domain &amp; Chrome Account</h2>
+    <h2>2. Personal, Industry Domain &amp; Browser Setup</h2>
     <div class="grid-2">
       <label class="field">Full Name<input id="f-name" type="text" /></label>
       <label class="field">Email Address<input id="f-email" type="email" /></label>
@@ -1424,11 +1475,19 @@ _PROFILE_EDITOR_HTML = """<!DOCTYPE html>
       <label class="field">Target Headline / Current Role<input id="f-headline" type="text" /></label>
       <label class="field">Years of Experience<input id="f-years" type="number" min="0" max="50" /></label>
       <label class="field">Current City<input id="f-city" type="text" /></label>
-      <label class="field">Chrome Profile (Detected from Local State)
+      <label class="field">Browser App (Detected on This Device)
+        <select id="f-browser-select" onchange="pickBrowserApp()"></select>
+      </label>
+      <label class="field">Browser Executable Path (optional / auto)<input id="f-chrome-exe" type="text" placeholder="Auto-detect Chrome / Chromium" /></label>
+      <label class="field">Browser Profile Mode
         <select id="f-chrome-select" onchange="pickChromeProfile()"></select>
       </label>
-      <label class="field">Chrome Profile Display Name<input id="f-chrome-name" type="text" /></label>
-      <label class="field">Chrome Account Email<input id="f-chrome-email" type="email" /></label>
+      <label class="field">Browser Profile Label (optional)<input id="f-chrome-name" type="text" placeholder="e.g. Personal / Work" /></label>
+      <label class="field">Google / Portal Login Email (optional)<input id="f-chrome-email" type="email" /></label>
+    </div>
+    <div class="controls" style="margin-top:12px">
+      <button type="button" class="stop" onclick="resetBrowserSession()">Reset Browser Profile / Start Blank Sign-In</button>
+      <span class="sub">Clearing the browser profile affects only this workspace so a new user can sign in from scratch.</span>
     </div>
   </section>
 
@@ -1463,7 +1522,7 @@ _PROFILE_EDITOR_HTML = """<!DOCTYPE html>
 
   <section class="card">
     <h2>5. Company, Agency &amp; Keyword Exclusions</h2>
-    <div class="grid-3" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px;">
+    <div class="grid-3">
       <label class="field">Blocked Companies / Staffing Agencies (comma-separated)<input id="f-excl-companies" type="text" placeholder="e.g. Example Agency, Recruiting Co" /></label>
       <label class="field">Blocked Title / JD Keywords (comma-separated)<input id="f-excl-keywords" type="text" placeholder="e.g. unpaid, internship, night shift" /></label>
       <label class="field">Same-Company Cooldown Days (0 = disabled)<input id="f-excl-cooldown" type="number" min="0" max="365" /></label>
@@ -1486,6 +1545,11 @@ _PROFILE_EDITOR_HTML = """<!DOCTYPE html>
 <script>
 let PORTALS = [];
 let CHROME_LIST = [];
+let BROWSER_LIST = [];
+let SELECTED_BROWSER_NAME = '';
+let SELECTED_BROWSER_UD = '';
+let SELECTED_PROFILE_MODE = 'fresh';
+let SELECTED_PROFILE_DIR = '';
 function showToast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg; el.style.display = 'block';
@@ -1504,12 +1568,39 @@ function renderPortals() {
     </tr>`).join('') + '</tbody></table>';
 }
 function addPortalRow() { PORTALS.push({company: '', platform: 'custom', url: 'https://', locations: document.getElementById('f-cities').value}); renderPortals(); }
+function pickBrowserApp() {
+  const v = document.getElementById('f-browser-select').value;
+  if (v === '' || !BROWSER_LIST[Number(v)]) {
+    SELECTED_BROWSER_NAME = '';
+    SELECTED_BROWSER_UD = '';
+    return;
+  }
+  const b = BROWSER_LIST[Number(v)];
+  SELECTED_BROWSER_NAME = b.name || '';
+  SELECTED_BROWSER_UD = b.user_data_dir || '';
+  document.getElementById('f-chrome-exe').value = b.executable_path || '';
+}
 function pickChromeProfile() {
-  const idx = document.getElementById('f-chrome-select').value;
-  if (idx === '' || !CHROME_LIST[Number(idx)]) return;
-  const c = CHROME_LIST[Number(idx)];
+  const v = document.getElementById('f-chrome-select').value;
+  if (v === '__fresh__' || v === '') {
+    SELECTED_PROFILE_MODE = 'fresh';
+    SELECTED_PROFILE_DIR = '';
+    document.getElementById('f-chrome-name').value = '';
+    return;
+  }
+  if (!CHROME_LIST[Number(v)]) return;
+  const c = CHROME_LIST[Number(v)];
+  SELECTED_PROFILE_MODE = 'clone_existing';
+  SELECTED_PROFILE_DIR = c.dir || '';
   document.getElementById('f-chrome-name').value = c.name || '';
   document.getElementById('f-chrome-email').value = c.email || '';
+}
+async function resetBrowserSession() {
+  if (!confirm('Clear saved browser cookies & session in this workspace and start fresh?')) return;
+  const resp = await fetch('/api/browser/reset', { method: 'POST' });
+  const data = await resp.json();
+  showToast(data.message || (data.ok ? 'Browser profile reset!' : 'Reset failed'));
+  if (data.ok) await initEditor();
 }
 async function uploadResume() {
   const fInput = document.getElementById('resume-file');
@@ -1543,6 +1634,11 @@ async function saveProfile() {
     headline: document.getElementById('f-headline').value,
     years_of_experience: document.getElementById('f-years').value,
     city: document.getElementById('f-city').value,
+    chrome_browser_name: SELECTED_BROWSER_NAME,
+    chrome_executable_path: document.getElementById('f-chrome-exe').value,
+    chrome_user_data_dir: SELECTED_BROWSER_UD,
+    chrome_profile_mode: SELECTED_PROFILE_MODE,
+    chrome_profile_directory: SELECTED_PROFILE_DIR,
     chrome_display_name: document.getElementById('f-chrome-name').value,
     chrome_email: document.getElementById('f-chrome-email').value,
     target_locations: document.getElementById('f-cities').value,
@@ -1613,11 +1709,30 @@ async function initEditor() {
   document.getElementById('f-excl-companies').value = (ex.blocked_companies || []).join(', ');
   document.getElementById('f-excl-keywords').value = (ex.blocked_keywords || []).join(', ');
   document.getElementById('f-excl-cooldown').value = ex.company_cooldown_days ?? 30;
+  document.getElementById('f-chrome-exe').value = p.chrome_executable_path || '';
   document.getElementById('f-chrome-name').value = p.chrome_display_name || '';
   document.getElementById('f-chrome-email').value = p.chrome_email || '';
+  BROWSER_LIST = st.browsers || [];
+  SELECTED_BROWSER_NAME = p.chrome_browser_name || '';
+  SELECTED_BROWSER_UD = p.chrome_user_data_dir || '';
+  const bSel = document.getElementById('f-browser-select');
+  bSel.innerHTML = '<option value="">-- Auto / Custom Path --</option>' +
+    BROWSER_LIST.map((b, idx) => `<option value="${idx}">${b.name} (${b.executable_path})</option>`).join('');
+  const bMatchIdx = BROWSER_LIST.findIndex(b => (p.chrome_executable_path && b.executable_path === p.chrome_executable_path));
+  bSel.value = bMatchIdx >= 0 ? String(bMatchIdx) : '';
+
   CHROME_LIST = st.chrome_profiles || [];
-  document.getElementById('f-chrome-select').innerHTML = '<option value="">-- Select Chrome Profile --</option>' +
+  SELECTED_PROFILE_MODE = p.chrome_profile_mode || 'fresh';
+  SELECTED_PROFILE_DIR = p.chrome_profile_directory || '';
+  const cSel = document.getElementById('f-chrome-select');
+  cSel.innerHTML = '<option value="__fresh__">Start Fresh Blank Profile from Scratch (New Device / Clean Sign-In)</option>' +
     CHROME_LIST.map((c, idx) => `<option value="${idx}">${c.dir}: ${c.name} (${c.email})</option>`).join('');
+  if (SELECTED_PROFILE_MODE === 'clone_existing' && SELECTED_PROFILE_DIR) {
+    const pIdx = CHROME_LIST.findIndex(c => c.dir === SELECTED_PROFILE_DIR);
+    cSel.value = pIdx >= 0 ? String(pIdx) : '__fresh__';
+  } else {
+    cSel.value = '__fresh__';
+  }
   PORTALS = Array.isArray(p.company_career_pages) ? p.company_career_pages : [];
   renderPortals();
 }
@@ -2068,6 +2183,11 @@ def create_dashboard_server(
                 if parsed.path == "/api/profile/save":
                     payload = json.loads(body.decode("utf-8")) if body else {}
                     res = save_profile_from_editor(config, save_lock, payload)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if parsed.path == "/api/browser/reset":
+                    res = reset_workspace_browser_profile(config, save_lock)
                     self._send_json(HTTPStatus.OK, res)
                     return
 

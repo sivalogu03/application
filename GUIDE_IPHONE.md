@@ -56,11 +56,11 @@ You can pick your resume in either of two easy ways:
 
 ## Step 4: How Setup Works (For Beginners)
 
-During `./setup.sh`, brackets show values detected from your resume—press **Enter** to accept or type updates:
-- **Name, Email, Phone, Industry Domain** (works for IT, Healthcare, Finance, HR, Sales, Operations, Engineering, etc.)
-- **Target Cities & Roles**
-- **Notice Period, Current/Expected CTC, Minimum Floor**
-- **Optional Exclusions** (blocked companies, blocked keywords, company cooldown days)
+When running `./setup.sh` (pass `--fresh` anytime to clear old test data and start from scratch):
+- **`[M]` / `[1]` / `[0]` Resume Picker**: Skip or enter details manually, then upload `resume.pdf` visually in Safari via Apple Files / iCloud Drive.
+- **Name, Email, Phone, Industry Domain**: Zero foreign user data is ever shown—everything starts blank and saves only inside your folder (`IT`, `Healthcare`, `Finance`, `HR`, `Sales`, `Operations`, `Engineering`, etc.).
+- **Target Cities & Roles, Notice Period, Salary/Exclusions**: Optional salary/exclusion fields can be left empty if not needed.
+- **Browser Choice (`[0]` Fresh Blank Profile / `[S]` Skip on iSH)**: Choose `[S]` (or Fresh Blank Profile) on iPhone; note always use forward slash `./dashboard.sh` in terminal (never Windows `.\`).
 
 Start the web dashboard anytime with:
 ```sh

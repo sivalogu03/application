@@ -5,11 +5,13 @@ ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 VENV_DIR="$ROOT_DIR/.venv"
 SKIP_SETUP=0
 CRM_ONLY=0
+FRESH_FLAG=0
 PASS_USER=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --skip-setup) SKIP_SETUP=1 ;;
     --crm-only|--lightweight|--no-browser) CRM_ONLY=1 ;;
+    --fresh) FRESH_FLAG=1 ;;
     --user)
       shift || true
       PASS_USER="${1:-}"
@@ -38,10 +40,11 @@ UNAME_M=$(uname -m 2>/dev/null || echo "")
 # [1/4] Install OS-level prerequisites cleanly in one command
 # ------------------------------------------------------------
 if [ "$IS_TERMUX" -eq 1 ]; then
-  echo "[1/4] Detected Android Termux — installing Python, PDF tools & storage support..."
+  echo "[1/4] Detected Android Termux — installing Python, Node.js (for Playwright), PDF tools & storage support..."
   pkg update -y
   pkg upgrade -y -o Dpkg::Options::="--force-confold" || true
-  pkg install -y git python python-pip python-pillow libjpeg-turbo freetype zlib libxml2 libxslt clang make pkg-config termux-api || pkg install -y git python python-pip python-pillow libjpeg-turbo freetype zlib libxml2 libxslt clang make pkg-config
+  pkg install -y git python python-pip python-pillow nodejs libjpeg-turbo freetype zlib libxml2 libxslt clang make pkg-config termux-api || pkg install -y git python python-pip python-pillow nodejs libjpeg-turbo freetype zlib libxml2 libxslt clang make pkg-config
+  pkg install -y python-greenlet 2>/dev/null || true
   if [ "$CRM_ONLY" -eq 0 ]; then
     echo "      Installing Termux Chromium (pass --crm-only to skip ~800 MB browser download)..."
     pkg install -y x11-repo tur-repo || true
@@ -163,8 +166,12 @@ if [ "$SKIP_SETUP" -eq 1 ]; then
   exit 0
 fi
 
-echo "[4/4] Launching ./setup.sh (resume picker + profile onboarding)..."
-if [ -n "$PASS_USER" ]; then
+echo "[4/4] Launching ./setup.sh (resume picker + browser selector + profile onboarding)..."
+if [ -n "$PASS_USER" ] && [ "$FRESH_FLAG" -eq 1 ]; then
+  exec "$ROOT_DIR/setup.sh" --user "$PASS_USER" --fresh
+elif [ -n "$PASS_USER" ]; then
   exec "$ROOT_DIR/setup.sh" --user "$PASS_USER"
+elif [ "$FRESH_FLAG" -eq 1 ]; then
+  exec "$ROOT_DIR/setup.sh" --fresh
 fi
 exec "$ROOT_DIR/setup.sh"

@@ -31,13 +31,12 @@ git clone https://github.com/sivalogu03/application.git && cd application && chm
 
 ---
 
-## Step 2: Choose Your Resume PDF & Complete Setup
+## Step 2: Choose Your Resume PDF, Browser & Complete Setup
 
-1. **Method A — Pick from Downloads / Documents in Terminal**:
-   `./setup.sh` automatically scans `~/Downloads`, `~/Documents`, and `~/Desktop` for PDF files and lists them `[1] ...`, `[2] ...`. Enter the number next to your resume PDF (or paste its path, or copy `~/Downloads/My_Resume.pdf` as `./resume.pdf`).
-2. **Method B — Pick Visually in Chrome / Safari**:
-   Press **Enter** to skip terminal resume selection, run `./dashboard.sh`, open **`http://127.0.0.1:8765`**, and choose your PDF right from Finder via the **First-Time Setup** card or `/profile`.
-3. During `./setup.sh`, press **Enter** to accept detected fields (or customize target roles, cities, notice period, CTC floor/range, exclusions, and your Chrome profile auto-detected from `~/Library/Application Support/Google/Chrome/Local State`).
+1. **Method A — Pick in Terminal (`./setup.sh`, add `--fresh` to reset from scratch)**:
+   `./setup.sh` offers `[M]` Finder File Chooser, scans `~/Downloads`, `~/Documents`, and `~/Desktop` for PDF files (`[1] ...`), and offers `[0]` to start blank without a resume yet. Next, select your **Browser App** (`Google Chrome`, `Chromium`, `Brave`, `Edge`, or custom path) and choose **`[0] Start FRESH Blank Browser Profile from Scratch`** (clean empty session for new setups) or an existing Chrome profile in `~/Library/Application Support/Google/Chrome/Local State`.
+2. **Method B — Pick Visually in Chrome / Safari (`/profile`)**:
+   Press **Enter** / run `./setup.sh --non-interactive`, launch `./dashboard.sh`, open **`http://127.0.0.1:8765/profile`**, upload your PDF via Finder, choose your Browser App, or click **Reset Browser Profile** anytime.
 
 *(Optional role-specific templates such as `resume_fullstack.pdf`, `resume_frontend.pdf`, or `resume_php.pdf` placed in the same folder are automatically matched per job!)*
 

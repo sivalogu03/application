@@ -68,6 +68,9 @@ ALL-IN-ONE ONE-COMMAND INSTALL BY DEVICE
   Note: iOS blocks desktop Chrome inside iSH/a-Shell. Use Safari on
   iPhone locally for Tailored PDFs, Cover Letters, Interview Prep Q&As,
   and CRM tracking — or pair over Wi-Fi/Cloud VPS for 24/7 auto-apply.
+  Always use "./script.sh" (forward slash) on Mac/Android/iPhone and
+  ".\script" (backslash) on Windows. Choose "[0] Fresh Blank Profile"
+  or run "--fresh" in setup whenever starting cleanly on a new device.
 
 ----------------------------------------------------------------------
 EVERYDAY COMMANDS

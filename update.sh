@@ -50,8 +50,21 @@ if [ "$SKIP_PIP" -eq 0 ]; then
   PY_BIN="$ROOT_DIR/.venv/bin/python3"
   [ -x "$PY_BIN" ] || PY_BIN="$ROOT_DIR/.venv/bin/python"
   [ -x "$PY_BIN" ] || PY_BIN=$(command -v python3 || command -v python)
-  echo "[Pip] Syncing requirements.txt via $PY_BIN..."
-  "$PY_BIN" -m pip install -r "$ROOT_DIR/requirements.txt"
+  IS_TERMUX=0
+  if [ -n "${TERMUX_VERSION:-}" ] || [ -d "/data/data/com.termux/files/usr" ]; then
+    IS_TERMUX=1
+  fi
+  if [ "$IS_TERMUX" -eq 1 ]; then
+    echo "[Termux] Ensuring native Node.js & PDF dependencies for Playwright..."
+    pkg install -y nodejs python-pillow 2>/dev/null || true
+    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 "$PY_BIN" -m pip install --prefer-binary reportlab pypdf playwright || "$PY_BIN" -m pip install --prefer-binary reportlab pypdf
+  elif command -v apk >/dev/null 2>&1; then
+    echo "[Alpine/iSH] Syncing PDF dependencies..."
+    "$PY_BIN" -m pip install --prefer-binary reportlab pypdf || "$PY_BIN" -m pip install reportlab pypdf
+  else
+    echo "[Pip] Syncing requirements.txt via $PY_BIN..."
+    "$PY_BIN" -m pip install -r "$ROOT_DIR/requirements.txt"
+  fi
 else
   echo "[Pip] Skipped pip sync (--skip-pip set)."
 fi

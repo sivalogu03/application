@@ -175,8 +175,13 @@
     }
   },
   "chrome_profile": {
-    "display_name": "Your Chrome Name",
-    "email": "you@example.com",
+    "browser_name": "",
+    "executable_path": "",
+    "user_data_dir": "",
+    "profile_directory": "",
+    "profile_mode": "fresh",
+    "display_name": "",
+    "email": "",
     "cdp_url": "http://127.0.0.1:9222"
   }
 }

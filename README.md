@@ -30,7 +30,7 @@ All commands support **`--user <name>`** for isolated multi-user workspaces unde
 |---|---|---|---|
 | **All-in-One Installer** | `.\install` *(or `install.bat`)* | `./install.sh` | Automatically detects Windows, macOS, Android Termux, iPhone iSH/a-Shell, or Linux; installs OS packages + Python tools in one command; requests mobile storage access; and launches setup (`--crm-only` on Termux skips Chromium download; `--skip-setup` skips wizard). |
 | **Pick Resume from Device** | `python autopilot.py pick-resume` | `python3 autopilot.py pick-resume` | Scans Downloads/Documents or launches Android Media/Document Library picker (`termux-storage-get`) and copies your chosen PDF to `./resume.pdf`. |
-| **Setup / Configure Profile** | `.\setup` | `./setup.sh` | Guides resume selection/upload, extracts skills & details locally, detects local Chrome profile, and writes your private `candidate_profile.json` + `applied_jobs.json`. Supports `--resume <path>`, `--non-interactive`, `--user <name>`. |
+| **Setup / Configure Profile** | `.\setup` | `./setup.sh` | Guides resume selection/upload, lets you choose your Browser App (Chrome / Chromium / Brave / Edge) & either a **Fresh Blank Profile from Scratch** (`--fresh`) or local profile, and writes your private `candidate_profile.json` + `applied_jobs.json`. Supports `--resume <path>`, `--fresh`, `--non-interactive`, `--user <name>`. |
 | **Start 24/7 Autopilot** | `.\start` | `./start.sh` | Launches/attaches Chrome CDP (`127.0.0.1:9222`) and runs 5-minute scanning cycles (`Fallback notice:` shown cleanly on Chromium-less iOS iSH sandboxes). Supports `--verify-logins`, `--user <name>`. |
 | **Check Status & Quotas** | `.\status` | `./status.sh` | Shows `RUNNING`/`STOPPED`, PID liveness, CDP profile, counts, remaining daily quotas, and recent logs. |
 | **Stop Cleanly & Report** | `.\stop` | `./stop.sh` | Stops daemon cleanly without closing Chrome and saves `logs/last_session_report.md`. |
@@ -66,7 +66,7 @@ application/
 
 ## Privacy & Per-Project Data Isolation
 
-- **Zero Shared Personal Data**: `.gitignore` and `.gitattributes` keep `candidate_profile.json`, `resume.pdf`, `resume_*.pdf`, `applied_jobs.json`, `chrome_profile_data/`, `profiles/`, `logs/`, `applications/`, `backups/`, `*.pid`, `*.flag`, and `.venv/` strictly local to your folder.
+- **Zero Shared Personal Data**: `.gitignore` and `.gitattributes` keep `candidate_profile.json`, `resume.pdf`, `resume_*.pdf`, `applied_jobs.json`, `chrome_profile_data/`, `profiles/`, `logs/`, `applications/`, `backups/`, `*.pid`, `*.flag`, and `.venv/` strictly local to your folder. Running setup on any new device starts from scratch with a clean blank browser profile and zero third-party details.
 - **Auto Google / Indeed / LinkedIn SSO & Zero-Draft Submit**: Portals requiring login (such as Freshworks / SmartRecruiters, Workday, and Greenhouse) automatically trigger **Continue with Google / Indeed / LinkedIn** via your signed-in Chrome profile, skip **Save as Draft** buttons, and walk every step until final submission across Windows, macOS, Android Termux, and Linux/Docker.
 - **Per-Workspace Isolation**: Every clone or `--user <name>` profile stores only that person's chosen resume PDF, settings, and applications inside its own folder.
 - **Safe Clean Sharing**: **Template ZIP** (`GET /export-template`) exports scripts, container files, and guides only—never your resume, cookies, or personal records.
