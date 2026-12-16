@@ -53,6 +53,7 @@ TEMPLATE_EXPORT_ALLOWLIST = (
     ".gitattributes",
     "requirements.txt",
     "install.ps1",
+    "install.bat",
     "install.sh",
     "start.ps1",
     "start.bat",
@@ -643,7 +644,7 @@ def load_dashboard_state(config: autopilot.AutopilotConfig) -> dict[str, Any]:
     return {
         "workspace_dir": str(config.workspace_dir),
         "user_name": config.user_name or "default",
-        "candidate_name": str(profile.get("name") or "Candidate"),
+        "candidate_name": str(profile.get("name") or "New Candidate (Setup Required)"),
         "platform": sys.platform,
         "run_state": run_state,
         "daemon_pid": pid,
@@ -898,61 +899,73 @@ _SHARED_CSS = """
     --warn: #f59e0b; --bad: #ef4444;
   }
   * { box-sizing: border-box; }
+  html, body { max-width: 100%; overflow-x: hidden; }
   body { margin: 0; font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif; background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased; }
-  header { padding: 14px 20px; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: center; background: #0f1629; }
-  h1 { margin: 0; font-size: 18px; font-weight: 700; }
-  nav.top-nav { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
-  nav.top-nav a { color: var(--text); padding: 9px 12px; min-height: 44px; display: inline-flex; align-items: center; border-radius: 8px; border: 1px solid var(--border); background: var(--card-alt); font-size: 13px; text-decoration: none; }
+  header { padding: 14px 20px; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: center; background: #0f1629; max-width: 100%; }
+  h1 { margin: 0; font-size: 18px; font-weight: 700; line-height: 1.25; }
+  nav.top-nav { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; max-width: 100%; }
+  nav.top-nav a { color: var(--text); padding: 9px 12px; min-height: 44px; display: inline-flex; align-items: center; border-radius: 8px; border: 1px solid var(--border); background: var(--card-alt); font-size: 13px; text-decoration: none; white-space: nowrap; }
   nav.top-nav a.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; min-height: 36px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--card-alt); border: 1px solid var(--border); }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; min-height: 36px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--card-alt); border: 1px solid var(--border); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ok { color: var(--ok); border-color: rgba(34,197,94,0.4); }
   .bad { color: var(--bad); border-color: rgba(239,68,68,0.4); }
   .warn { color: var(--warn); border-color: rgba(245,158,11,0.4); }
-  main { padding: 16px 20px 84px; max-width: 1440px; margin: 0 auto; display: grid; gap: 16px; }
-  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 12px; }
-  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  main { padding: 16px 20px 84px; max-width: 1440px; width: 100%; margin: 0 auto; display: grid; gap: 16px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 12px; min-width: 0; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; min-width: 0; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; min-width: 0; max-width: 100%; }
   .card h2 { margin: 0 0 10px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
-  .metric { font-size: 21px; font-weight: 700; }
-  .sub { font-size: 12.5px; color: var(--muted); margin-top: 4px; word-break: break-word; }
+  .metric { font-size: 21px; font-weight: 700; word-break: break-word; }
+  .sub { font-size: 12.5px; color: var(--muted); margin-top: 4px; word-break: break-word; overflow-wrap: anywhere; }
   .bar { height: 7px; border-radius: 4px; background: #1e2944; margin-top: 8px; overflow: hidden; }
   .bar > span { display: block; height: 100%; background: var(--accent); }
   .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
-  button, select, input, textarea { font-family: inherit; font-size: 14px; color: var(--text); background: var(--card-alt); border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; min-height: 44px; }
+  button, select, input, textarea { font-family: inherit; font-size: 14px; color: var(--text); background: var(--card-alt); border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; min-height: 44px; max-width: 100%; touch-action: manipulation; }
   button { cursor: pointer; font-weight: 600; }
   button:hover { border-color: var(--accent); }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   button.start { background: #15803d; border-color: #22c55e; color: #fff; }
   button.stop { background: #991b1b; border-color: #ef4444; color: #fff; }
-  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; max-width: 100%; min-width: 0; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; word-break: break-word; overflow-wrap: anywhere; }
   th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--card); z-index: 2; }
   a { color: #7cb2ff; text-decoration: none; }
   a:hover { text-decoration: underline; }
   .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
   .mini { padding: 8px 11px; min-height: 44px; font-size: 13px; }
-  .toast { position: fixed; right: 16px; bottom: 72px; background: #1c2c4d; border: 1px solid var(--accent); padding: 11px 15px; border-radius: 8px; display: none; font-size: 13.5px; z-index: 99; max-width: 90vw; }
+  .toast { position: fixed; right: 16px; bottom: 82px; background: #1c2c4d; border: 1px solid var(--accent); padding: 11px 15px; border-radius: 8px; display: none; font-size: 13.5px; z-index: 99; max-width: calc(100vw - 32px); }
   .hidden { display: none !important; }
-  .alert-item { padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--card-alt); margin-bottom: 8px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; align-items: center; }
-  .gate-banner { border: 2px solid var(--warn); background: rgba(245, 158, 11, 0.14); border-radius: 10px; padding: 14px 16px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; align-items: center; }
-  label.field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--muted); }
-  label.field input, label.field select, label.field textarea { color: var(--text); width: 100%; }
+  .alert-item { padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--card-alt); margin-bottom: 8px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; align-items: center; min-width: 0; max-width: 100%; }
+  .alert-item > div { min-width: 0; max-width: 100%; }
+  .gate-banner { border: 2px solid var(--warn); background: rgba(245, 158, 11, 0.14); border-radius: 10px; padding: 14px 16px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; align-items: center; max-width: 100%; }
+  .onboard-banner { border: 2px solid var(--accent); background: rgba(79, 140, 255, 0.12); border-radius: 10px; padding: 14px 16px; display: grid; gap: 10px; max-width: 100%; }
+  .drop-picker { border: 2px dashed var(--accent); border-radius: 10px; padding: 12px; background: rgba(79, 140, 255, 0.08); display: flex; flex-wrap: wrap; gap: 10px; align-items: center; width: 100%; }
+  .drop-picker input[type="file"] { flex: 1 1 220px; min-width: 0; width: 100%; padding: 8px; }
+  label.field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--muted); min-width: 0; }
+  label.field input, label.field select, label.field textarea { color: var(--text); width: 100%; min-width: 0; }
   .mobile-dock { display: none; }
 
   @media (max-width: 768px) {
-    header { padding: 12px 14px; }
-    main { padding: 12px 12px 90px; }
-    button, select, input, textarea { font-size: 16px; min-height: 46px; }
-    .controls > * { flex: 1 1 auto; }
+    header { padding: 12px 12px; gap: 10px; }
+    header > div { width: 100%; min-width: 0; }
+    h1 { font-size: 16.5px; }
+    nav.top-nav { gap: 6px; }
+    nav.top-nav a { padding: 8px 10px; font-size: 12.5px; min-height: 40px; flex: 1 1 auto; justify-content: center; }
+    header .controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; width: 100%; }
+    header .controls .pill { grid-column: span 2; }
+    main { padding: 10px 10px 92px; gap: 12px; }
+    .grid-4, .grid-2 { grid-template-columns: 1fr; }
+    button, select, input, textarea { font-size: 16px; min-height: 46px; width: 100%; }
+    .btn-row button, .tabs button, .controls button { width: auto; flex: 1 1 130px; }
     .crm-table thead { display: none; }
-    .crm-table, .crm-table tbody, .crm-table tr, .crm-table td { display: block; width: 100%; }
+    .crm-table, .crm-table tbody, .crm-table tr, .crm-table td { display: block; width: 100%; min-width: 0; }
     .crm-table tr { background: var(--card-alt); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; }
     .crm-table td { border-bottom: 1px solid rgba(38,51,84,0.6); padding: 8px 0; }
     .crm-table td:last-child { border-bottom: none; }
     .crm-table td::before { content: attr(data-label); display: block; font-size: 11px; text-transform: uppercase; color: var(--muted); font-weight: 700; margin-bottom: 4px; }
-    .mobile-dock { position: fixed; left: 0; right: 0; bottom: 0; z-index: 90; background: #0f1629; border-top: 1px solid var(--border); padding: 8px 10px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-    .mobile-dock button, .mobile-dock a button { width: 100%; min-height: 44px; padding: 6px 4px; font-size: 12.5px; }
+    .mobile-dock { position: fixed; left: 0; right: 0; bottom: 0; z-index: 90; background: #0f1629; border-top: 1px solid var(--border); padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+    .mobile-dock button, .mobile-dock a button { width: 100%; min-height: 44px; padding: 6px 4px; font-size: 12px; }
   }
 """
 
@@ -1028,6 +1041,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   </div>
 </header>
 <main>
+  <section id="onboard-banner" class="onboard-banner hidden"></section>
   <section id="human-gate-banner" class="gate-banner hidden"></section>
   <section class="grid-4" id="quota-cards"></section>
   <section class="grid-4" id="telemetry-cards"></section>
@@ -1089,8 +1103,29 @@ function showToast(msg) {
   window.__tTimer = setTimeout(() => { el.style.display = 'none'; }, 2600);
 }
 async function copyText(txt, label) {
-  try { await navigator.clipboard.writeText(txt || ''); showToast('Copied ' + label); }
-  catch (_) { showToast('Copy unavailable in browser context'); }
+  const val = String(txt || '');
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(val);
+      showToast('Copied ' + label);
+      return;
+    }
+  } catch (_) {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = val;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    showToast(ok ? ('Copied ' + label) : 'Copy blocked by browser');
+  } catch (_) {
+    showToast('Copy unavailable in browser context');
+  }
 }
 function showTab(name) {
   for (const k of ['crm', 'outreach', 'followups']) {
@@ -1126,6 +1161,51 @@ async function savePipeline(idx) {
   const data = await resp.json();
   if (data.ok) { rec.pipeline_stage = stage; rec.crm_notes = notes; showToast('Saved pipeline for ' + rec.company); }
   else { showToast('Save error: ' + (data.error || resp.status)); }
+}
+function renderOnboardingBanner() {
+  const box = document.getElementById('onboard-banner');
+  const pe = (STATE && STATE.profile_editor) || {};
+  if (pe.exists && pe.resume_exists && (pe.name || pe.email)) {
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    return;
+  }
+  box.classList.remove('hidden');
+  box.innerHTML = `
+    <div>
+      <span class="pill">FIRST-TIME SETUP (ISOLATED WORKSPACE)</span>
+      <strong style="display:block; margin-top:6px;">Choose your Resume PDF from Phone Storage, Media/Documents Picker, or Computer</strong>
+      <div class="sub" style="color:var(--text)">Your resume &amp; profile are saved privately inside <code>${esc(STATE.workspace_dir)}</code> (never shared across projects).</div>
+    </div>
+    <div class="drop-picker">
+      <input id="home-resume-file" type="file" accept=".pdf,application/pdf,application/octet-stream" onchange="quickSetupFromHome()" />
+      <button class="primary" onclick="quickSetupFromHome()">Parse &amp; Save Profile</button>
+      <a href="/profile"><button type="button">Full Profile Editor</button></a>
+    </div>`;
+}
+async function quickSetupFromHome() {
+  const fInput = document.getElementById('home-resume-file');
+  if (!fInput || !fInput.files.length) { showToast('Select a resume PDF first'); return; }
+  const fd = new FormData(); fd.append('resume', fInput.files[0]);
+  showToast('Uploading & parsing resume...');
+  const resp = await fetch('/api/profile/parse-resume', { method: 'POST', body: fd });
+  const data = await resp.json();
+  if (!data.ok) { showToast('Error: ' + (data.error || resp.status)); return; }
+  const p = data.parsed || {};
+  const saveResp = await fetch('/api/profile/save', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      name: p.name || '', email: p.email || '', phone: p.phone || '',
+      domain: p.domain || 'General', headline: p.headline || 'Specialist',
+      years_of_experience: p.years_of_experience ?? 3, city: p.city || '',
+      target_locations: p.city || '', target_roles: p.headline || '',
+      skills: (p.skills || []).join(', '), certifications: (p.certifications || []).join(', '),
+      selected_projects: (p.selected_projects || []).join(', '), experience_summary: p.summary || ''
+    })
+  });
+  const sv = await saveResp.json();
+  showToast(sv.ok ? 'Resume saved & profile ready! Review in Profile tab.' : ('Save error: ' + (sv.error || saveResp.status)));
+  await loadState();
 }
 function renderHumanGateBanner() {
   const box = document.getElementById('human-gate-banner');
@@ -1285,7 +1365,7 @@ async function loadState() {
   filterSel.innerHTML = '<option value="">All Stages</option>' + (STATE.stages || []).map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join('');
   filterSel.value = curVal;
 
-  renderHumanGateBanner(); renderQuotas(); renderTelemetrySummary(); renderAlerts(); renderCrm(); renderOutreach(); renderFollowups();
+  renderOnboardingBanner(); renderHumanGateBanner(); renderQuotas(); renderTelemetrySummary(); renderAlerts(); renderCrm(); renderOutreach(); renderFollowups();
 }
 loadState();
 setInterval(loadState, 15000);
@@ -1321,12 +1401,12 @@ _PROFILE_EDITOR_HTML = """<!DOCTYPE html>
 </header>
 <main>
   <section class="card">
-    <h2>1. Upload &amp; Auto-Parse Resume PDF (Desktop / Mobile)</h2>
-    <div class="controls">
-      <input id="resume-file" type="file" accept="application/pdf,.pdf" />
+    <h2>1. Choose Resume PDF from Device / Phone Media Library / Files</h2>
+    <div class="drop-picker">
+      <input id="resume-file" type="file" accept=".pdf,application/pdf,application/octet-stream" onchange="uploadResume()" />
       <button class="primary" onclick="uploadResume()">Upload &amp; Parse Resume</button>
-      <span class="sub" id="resume-status">Upload resume.pdf to auto-fill Name, Email, Domain, Skills, Certifications, and Projects.</span>
     </div>
+    <div class="sub" id="resume-status" style="margin-top:8px">Tap Choose File to open your phone Media / Document Library or computer Downloads — auto-fills Name, Email, Domain, Skills, Certifications, and Projects locally in this workspace.</div>
   </section>
 
   <section class="card">
@@ -1638,7 +1718,7 @@ _PREP_HTML = """<!DOCTYPE html>
   .q-card { background: var(--card-alt); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 12px; }
   details { margin-top: 8px; }
   summary { cursor: pointer; color: #7cb2ff; font-weight: 600; min-height: 36px; display: flex; align-items: center; }
-  pre.brief-box { white-space: pre-wrap; font-family: inherit; background: var(--card-alt); border: 1px solid var(--border); border-radius: 8px; padding: 12px; line-height: 1.55; }
+  pre.brief-box { white-space: pre-wrap; font-family: inherit; background: var(--card-alt); border: 1px solid var(--border); border-radius: 8px; padding: 12px; line-height: 1.55; max-width: 100%; overflow-x: auto; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
@@ -1971,6 +2051,9 @@ def create_dashboard_server(
 
                 if parsed.path == "/api/profile/parse-resume":
                     pdf_bytes = _extract_uploaded_pdf(self.headers, body)
+                    if b"%PDF" not in pdf_bytes[:1024]:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Please choose a valid .pdf resume file."})
+                        return
                     with save_lock:
                         config.workspace_dir.mkdir(parents=True, exist_ok=True)
                         dest_pdf = config.workspace_dir / "resume.pdf"

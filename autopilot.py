@@ -8439,26 +8439,249 @@ def _prompt_with_default(label: str, default: str, non_interactive: bool) -> str
     return entered if entered else default
 
 
+def _is_termux_env() -> bool:
+    """Return True when running inside Android Termux."""
+    return (
+        bool(os.environ.get("TERMUX_VERSION"))
+        or "com.termux" in (os.environ.get("PREFIX") or "")
+        or Path("/data/data/com.termux/files/usr").exists()
+    )
+
+
+def _discover_resume_pdfs(workspace_dir: Path, max_results: int = 12) -> list[Path]:
+    """
+    Scan device Downloads / Documents / shared media directories for PDF candidates,
+    prioritizing filenames mentioning 'resume' or 'cv' and most recently modified files.
+    """
+    home_dir = Path(os.environ.get("HOME") or Path.home())
+    search_dirs: list[Path] = [workspace_dir]
+    if _is_termux_env():
+        search_dirs.extend(
+            [
+                home_dir / "storage" / "downloads",
+                home_dir / "storage" / "shared" / "Download",
+                home_dir / "storage" / "shared" / "Documents",
+                home_dir / "storage" / "shared",
+                home_dir / "downloads",
+                Path("/sdcard/Download"),
+                Path("/sdcard/Documents"),
+            ]
+        )
+    else:
+        search_dirs.extend(
+            [
+                home_dir / "Downloads",
+                home_dir / "Documents",
+                home_dir / "Desktop",
+            ]
+        )
+
+    found: list[Path] = []
+    seen_resolved: set[str] = set()
+    for folder in search_dirs:
+        if not folder.exists() or not folder.is_dir():
+            continue
+        try:
+            entries = list(folder.glob("*.pdf"))
+        except Exception:
+            continue
+        for p in entries:
+            if not p.is_file():
+                continue
+            name_low = p.name.lower()
+            if name_low.startswith(("tailored_resume", "cover")):
+                continue
+            try:
+                key = str(p.resolve())
+            except Exception:
+                key = str(p)
+            if key not in seen_resolved:
+                seen_resolved.add(key)
+                found.append(p)
+
+    def _sort_key(p: Path) -> tuple[int, int, float]:
+        n = p.name.lower()
+        is_exact_resume = 0 if n == "resume.pdf" else (1 if ("resume" in n or "cv" in n) else 2)
+        in_ws = 0 if p.parent == workspace_dir else 1
+        try:
+            mtime = -p.stat().st_mtime
+        except Exception:
+            mtime = 0.0
+        return (is_exact_resume, in_ws, mtime)
+
+    found.sort(key=_sort_key)
+    return found[:max_results]
+
+
+def _pick_resume_interactively(
+    config: AutopilotConfig,
+    candidate_resume: Path | None = None,
+    non_interactive: bool = False,
+) -> Path:
+    """
+    Locate or let the user pick a resume PDF via Android Media/Document library (`termux-storage-get`),
+    scanned phone/Downloads folders, or manual file path, saving into config.workspace_dir/resume.pdf.
+    """
+    default_resume = config.workspace_dir / "resume.pdf"
+    if candidate_resume and candidate_resume.exists():
+        return candidate_resume
+    if default_resume.exists():
+        return default_resume
+    if non_interactive or not (sys.stdin and sys.stdin.isatty()):
+        return candidate_resume or default_resume
+
+    is_termux = _is_termux_env()
+    if is_termux:
+        home_dir = Path(os.environ.get("HOME") or Path.home())
+        if not (home_dir / "storage").exists() and shutil.which("termux-setup-storage"):
+            print("Requesting Android storage permission so Downloads / Documents can be scanned...")
+            try:
+                subprocess.run(["termux-setup-storage"], check=False, timeout=20)
+                time.sleep(1.5)
+            except Exception:
+                pass
+
+    pdfs = _discover_resume_pdfs(config.workspace_dir)
+    has_doc_picker = bool(shutil.which("termux-storage-get"))
+
+    print("\n--- Choose Your Resume PDF ---")
+    if is_termux and has_doc_picker:
+        print("  [M] Open Android Document / Media Library Picker (recommended)")
+    elif is_termux:
+        print("  [Tip] Install Termux:API (F-Droid) + 'pkg install termux-api' for native Media/Document picker,")
+        print("        or pick directly in Android Chrome at http://127.0.0.1:8765/profile after setup.")
+
+    for idx, pdf_path in enumerate(pdfs, start=1):
+        try:
+            kb = max(1, int(pdf_path.stat().st_size // 1024))
+            loc_lbl = str(pdf_path.parent)
+        except Exception:
+            kb = 0
+            loc_lbl = ""
+        print(f"  [{idx}] {pdf_path.name} ({loc_lbl}, {kb} KB)")
+
+    if not pdfs:
+        print("  (No PDF files detected automatically in Downloads / Documents.)")
+
+    prompt_hint = "Pick number"
+    if is_termux and has_doc_picker:
+        prompt_hint += ", 'M' for Media Picker"
+    prompt_hint += ", paste PDF path, or press Enter to upload via browser later"
+
+    try:
+        choice = input(f"{prompt_hint}: ").strip()
+    except EOFError:
+        return default_resume
+
+    if not choice:
+        return default_resume
+
+    if choice.lower() == "m" and is_termux and has_doc_picker:
+        config.workspace_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            subprocess.run(["termux-storage-get", str(default_resume)], check=False)
+            if default_resume.exists() and default_resume.stat().st_size > 100:
+                print(f"Loaded resume via Android Document Picker -> {default_resume}")
+                return default_resume
+        except Exception as exc:
+            print(f"Android Document Picker could not complete ({exc}).")
+        return default_resume
+
+    if choice.isdigit():
+        pick_idx = int(choice) - 1
+        if 0 <= pick_idx < len(pdfs):
+            return pdfs[pick_idx]
+
+    return Path(choice.strip('"').strip("'")).expanduser()
+
+
+def cmd_pick_resume(config: AutopilotConfig, resume_arg: str = "") -> int:
+    """Copy a chosen resume PDF from phone Media/Document library or Downloads into this workspace."""
+    config.workspace_dir.mkdir(parents=True, exist_ok=True)
+    default_resume = config.workspace_dir / "resume.pdf"
+    chosen = Path(resume_arg).expanduser() if resume_arg else _pick_resume_interactively(config, candidate_resume=None, non_interactive=False)
+    if not chosen.exists() or not chosen.is_file():
+        print(
+            "No resume PDF selected yet. You can upload one anytime from your phone or PC browser "
+            f"via dashboard ('./dashboard.sh' -> http://127.0.0.1:8765/profile)."
+        )
+        return 1
+    if chosen.resolve() != default_resume.resolve():
+        shutil.copy2(chosen, default_resume)
+    parsed = _parse_resume_pdf_for_setup(default_resume)
+    print(f"Saved resume to {default_resume} ({len(parsed.get('skills', []))} skills detected).")
+    return 0
+
+
 def _build_fresh_profile_template(base_dir: Path) -> dict[str, Any]:
-    """Load structural template from candidate_profile.example.json or clean fallback skeleton."""
+    """
+    Load clean structural template from candidate_profile.example.json with all example
+    identity/personal fields wiped so every new install starts isolated with zero foreign data.
+    """
     example_path = base_dir / "candidate_profile.example.json"
     if example_path.exists():
         try:
             tmpl = load_json(example_path)
+            for str_k in (
+                "name",
+                "first_name",
+                "last_name",
+                "headline",
+                "resume_headline",
+                "current_location",
+                "city",
+                "state",
+                "email",
+                "phone",
+                "linkedin_url",
+                "github_url",
+                "portfolio_url",
+                "current_company",
+                "current_role",
+                "summary",
+                "experience_summary",
+            ):
+                tmpl[str_k] = ""
             tmpl["experience"] = []
             tmpl["education"] = []
             tmpl["selected_projects"] = []
             tmpl["notable_projects"] = []
-            tmpl["search_config"]["company_career_pages"] = []
+            tmpl["certifications"] = []
+            tmpl["target_locations"] = []
+            tmpl["target_roles"] = []
+            tmpl["skills"] = []
+            tmpl["search_config"] = {"keywords": [], "company_career_pages": []}
+            tmpl["exclusions"] = dict(tmpl.get("exclusions") or {"blocked_companies": [], "blocked_keywords": [], "company_cooldown_days": 30})
+            sa_clean = dict(tmpl.get("screening_answers") or {})
+            for clr_k in (
+                "current_company",
+                "current_designation",
+                "highest_education",
+                "graduation_year",
+            ):
+                sa_clean[clr_k] = ""
+            sa_clean["skill_experience_years"] = {}
+            sa_clean["preferred_locations"] = []
+            tmpl["screening_answers"] = sa_clean
+            tmpl["chrome_profile"] = {"display_name": "", "email": "", "cdp_url": CHROME_CDP_URL}
             return tmpl
         except Exception:
             pass
     return {
-        "target_locations": ["Bengaluru", "Chennai"],
+        "name": "",
+        "first_name": "",
+        "last_name": "",
+        "domain": "General",
+        "headline": "",
+        "target_locations": [],
         "location_aliases": {},
         "allow_remote": False,
+        "target_roles": [],
         "skills": [],
         "skill_aliases": {},
+        "certifications": [],
+        "selected_projects": [],
+        "notable_projects": [],
         "unpossessed_credentials": list(UNPOSSESSED_CREDENTIAL_KEYWORDS),
         "screening_answers": {},
         "search_config": {"keywords": [], "company_career_pages": []},
@@ -8484,7 +8707,7 @@ def _build_fresh_profile_template(base_dir: Path) -> dict[str, Any]:
             "max_corporate_per_portal": 5,
             "daily_submit_caps": dict(DEFAULT_DAILY_SUBMIT_CAPS),
         },
-        "chrome_profile": {},
+        "chrome_profile": {"display_name": "", "email": "", "cdp_url": CHROME_CDP_URL},
     }
 
 
@@ -8494,28 +8717,25 @@ def cmd_setup(
     non_interactive: bool = False,
 ) -> int:
     """
-    Interactive onboarding wizard: parses resume.pdf, prompts for preferences & Chrome
-    profile auto-detection, writes candidate_profile.json, and initializes workspace files.
+    Interactive onboarding wizard: locates/picks resume.pdf (including Android Document/Media library),
+    parses user details, configures Chrome profile, and saves everything cleanly inside config.workspace_dir.
     """
     config.workspace_dir.mkdir(parents=True, exist_ok=True)
     ws_label = f"user '{config.user_name}' ({config.workspace_dir})" if config.user_name else str(config.workspace_dir)
     print(f"=== Job Application Autopilot Setup [{ws_label}] ===")
 
-    # Resolve source resume.pdf
+    # Resolve source resume.pdf strictly inside this running workspace unless explicitly passed
     default_resume = config.workspace_dir / "resume.pdf"
-    candidate_resume = Path(resume_arg).expanduser() if resume_arg else (
-        default_resume if default_resume.exists() else (
-            config.base_dir / "resume.pdf" if config.workspace_dir == config.base_dir and (config.base_dir / "resume.pdf").exists() else default_resume
+    if resume_arg:
+        candidate_resume = Path(resume_arg).expanduser()
+    elif default_resume.exists():
+        candidate_resume = default_resume
+    else:
+        candidate_resume = _pick_resume_interactively(
+            config,
+            candidate_resume=None,
+            non_interactive=non_interactive,
         )
-    )
-    if not non_interactive and not resume_arg:
-        entered_path = _prompt_with_default(
-            "Path to resume.pdf (Enter if already placed or skip)",
-            str(candidate_resume) if candidate_resume.exists() else "",
-            non_interactive=False,
-        )
-        if entered_path:
-            candidate_resume = Path(entered_path).expanduser()
 
     parsed: dict[str, Any] = {}
     if candidate_resume.exists():
@@ -8702,6 +8922,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     setup_p.add_argument("--non-interactive", action="store_true", help="Accept parsed resume & detected defaults without prompts.")
     _add_workspace_flags(setup_p, suppress_default=True)
 
+    pick_p = sub.add_parser("pick-resume", help="Choose a resume PDF from phone storage / Downloads / Media Library.")
+    pick_p.add_argument("--resume", default="", help="Optional direct path to source resume PDF file.")
+    _add_workspace_flags(pick_p, suppress_default=True)
+
     start_p = sub.add_parser("start", help="Set RUNNING and launch background autopilot daemon.")
     start_p.add_argument("--verify-logins", action="store_true", help="Pause for initial login verification popup on start.")
     _add_workspace_flags(start_p, suppress_default=True)
@@ -8741,6 +8965,8 @@ def main() -> None:
                 non_interactive=bool(getattr(args, "non_interactive", False)),
             )
         )
+    if args.command == "pick-resume":
+        sys.exit(cmd_pick_resume(cfg, resume_arg=str(getattr(args, "resume", "") or "")))
     if args.command == "start":
         sys.exit(cmd_start(cfg, verify_logins=bool(getattr(args, "verify_logins", False))))
     if args.command == "stop":
