@@ -60,7 +60,7 @@ When running `./setup.sh` (pass `--fresh` anytime to clear old test data and sta
 - **`[M]` / `[1]` / `[0]` Resume Picker**: Skip or enter details manually, then upload `resume.pdf` visually in Safari via Apple Files / iCloud Drive.
 - **Name, Email, Phone, Industry Domain**: Zero foreign user data is ever shown—everything starts blank and saves only inside your folder (`IT`, `Healthcare`, `Finance`, `HR`, `Sales`, `Operations`, `Engineering`, etc.).
 - **Target Cities & Roles, Notice Period, Salary/Exclusions**: Optional salary/exclusion fields can be left empty if not needed.
-- **Browser Choice (`[0]` Fresh Blank Profile / `[S]` Skip on iSH)**: Choose `[S]` (or Fresh Blank Profile) on iPhone; note always use forward slash `./dashboard.sh` in terminal (never Windows `.\`).
+- **Chrome / Mobile App Choice (`[M]` Mobile Apps / `[C]` Chrome / `[S]` Skip)**: On iPhone, choose **`[M]` Mobile Chrome + LinkedIn / Naukri / Indeed Apps** so `./dashboard.sh` prepares tailored PDFs, 1-tap screening answers, and Universal Links that open directly in your installed **LinkedIn**, **Naukri**, or **Indeed** iOS app, then tap **Mark Applied in App** in Safari! Note always use forward slash `./dashboard.sh` (never Windows `.\`).
 
 Start the web dashboard anytime with:
 ```sh

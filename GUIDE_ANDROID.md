@@ -59,7 +59,10 @@ When `./install.sh` finishes installing dependencies, `./setup.sh` runs interact
 1. **Fresh Start vs Existing Files**: If old test files exist in the folder, pick **`[1] Start FRESH from scratch`** so no earlier data remains.
 2. **Choose Resume PDF (`[M]` Media Picker / `[1]..` Downloads / `[0]` Blank)**: Pick your resume from Android Media/Files, or `[0]` to start blank and upload later via Chrome. Brackets like `[Full Name]` only prefill from **your own** selected PDF—nothing foreign is shown when starting from scratch.
 3. **Full Name / Email / Phone / Cities / Domain / CTC / Exclusions**: Works for **any field** (`IT / Software`, `Healthcare`, `Finance`, `HR`, `Sales`, `Engineering`, etc.). Leave optional salary/exclusions empty if not needed.
-4. **Choose Browser & Fresh Blank Profile**: Pick Termux **Chromium** (or Chrome / Custom path) and select **`[0] Start FRESH Blank Browser Profile from Scratch`** so you sign into only your own Google, LinkedIn, Naukri, and Indeed accounts inside this project.
+4. **Choose Chrome Browser**: Works just like the Resume Picker with one simple prompt:
+   - **`[1] Termux Chromium`** — Runs headless background scanning using Job Pilot's built-in Pure-Python WebSocket CDP engine (bypasses Playwright's broken Android Node driver cleanly!). If headless Chromium is restricted on an Android ROM, it falls back seamlessly into Mobile App Queue mode.
+   - **`[M] Mobile Chrome + LinkedIn / Naukri / Indeed Apps`** — Zero desktop Chromium needed! Scans fresh matches every 5 minutes, tailors `tailored_resume.pdf` & `cover.pdf`, prepares 1-tap screening answers, and opens jobs directly inside your signed-in **LinkedIn**, **Naukri**, or **Indeed** Android app.
+   - **`[C] Custom Chrome / Chromium path`** — Point to any custom browser binary if desired.
 
 *(Prefer picking visually? Run `./setup.sh --non-interactive` or press Enter, start `./dashboard.sh`, and upload your resume + choose browser settings in Android Chrome at `http://127.0.0.1:8765/profile`.)*
 
@@ -72,17 +75,19 @@ When `./install.sh` finishes installing dependencies, `./setup.sh` runs interact
 ./dashboard.sh
 ```
 Open **`http://127.0.0.1:8765`** in **Android Chrome** to:
+- **Apply in LinkedIn / Naukri / Indeed Apps**: Tap quick-search buttons to open Today's jobs straight inside your native apps, tap **Open in LinkedIn / Naukri / Indeed App** on queued matches, copy all screening answers in 1 tap (`Copy Answers`), download your ATS `tailored_resume.pdf`, and tap **Mark Applied in App** to log follow-ups into CRM.
 - Upload/update `resume.pdf` via phone Media/Document picker and manage your profile (`/profile`).
 - Generate ATS-optimized `tailored_resume.pdf` & `cover.pdf`, inspect analytics (`/analytics`), drill 8-10 interview questions (`/prep`), and download `.ics` calendar invites.
 - Copy LinkedIn notes and cold emails in one tap (fixed for mobile browsers!).
 - Tap **Block Company** or update pipeline stages (`Applied` -> `Assessment` -> `HR Call` -> `Tech Round` -> `Offer`).
 
-### 2. Start / Check / Stop Background Scanning
+### 2. Start / Check / Stop Background Scanning & Open Next App Job
 In a second Termux session (swipe from the left edge of Termux -> **New Session** — always use forward slash `./`, NOT Windows `.\`):
 ```sh
-./start.sh     # Starts 5-minute scanning loop (uses native Termux Node.js + Chromium)
-./status.sh    # Shows live status, remaining quotas & recent logs
-./stop.sh      # Stops cleanly and saves logs/last_session_report.md
+./start.sh                    # Starts 5-min loop (Pure-Python CDP + Mobile App Queue)
+./status.sh                   # Shows live status, remaining quotas & recent logs
+./stop.sh                     # Stops cleanly and saves logs/last_session_report.md
+python3 autopilot.py open-next # Copies screening answers & opens next queued job in your Android app
 ```
 
 ### 3. Separate Profiles (`--user <name>`)

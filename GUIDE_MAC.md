@@ -34,7 +34,7 @@ git clone https://github.com/sivalogu03/application.git && cd application && chm
 ## Step 2: Choose Your Resume PDF, Browser & Complete Setup
 
 1. **Method A — Pick in Terminal (`./setup.sh`, add `--fresh` to reset from scratch)**:
-   `./setup.sh` offers `[M]` Finder File Chooser, scans `~/Downloads`, `~/Documents`, and `~/Desktop` for PDF files (`[1] ...`), and offers `[0]` to start blank without a resume yet. Next, select your **Browser App** (`Google Chrome`, `Chromium`, `Brave`, `Edge`, or custom path) and choose **`[0] Start FRESH Blank Browser Profile from Scratch`** (clean empty session for new setups) or an existing Chrome profile in `~/Library/Application Support/Google/Chrome/Local State`.
+   `./setup.sh` offers `[M]` Finder File Chooser, scans `~/Downloads`, `~/Documents`, and `~/Desktop` for PDF files (`[1] ...`), and offers `[0]` to start blank without a resume yet. Next, in the single **Choose Chrome Browser** prompt, pick **`[0]` Fresh Blank Chrome Session**, one of your existing Google Chrome profiles in `~/Library/Application Support/Google/Chrome`, `[M]` Mobile/App Deep-Link Queue Mode, or `[C]` Custom Chrome path.
 2. **Method B — Pick Visually in Chrome / Safari (`/profile`)**:
    Press **Enter** / run `./setup.sh --non-interactive`, launch `./dashboard.sh`, open **`http://127.0.0.1:8765/profile`**, upload your PDF via Finder, choose your Browser App, or click **Reset Browser Profile** anytime.
 

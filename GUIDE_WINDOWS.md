@@ -38,7 +38,7 @@ git clone https://github.com/sivalogu03/application.git; cd application; powersh
 ## Step 2: Pick Your Resume PDF, Browser & Complete Setup
 
 1. **Method A — Pick During `.\setup`** *(pass `--fresh` anytime to wipe old setup files and start 100% from scratch)*:
-   If `resume.pdf` isn't already in `application\`, `.\setup` lists PDFs found in your `Downloads` / `Documents` (`[M]` Windows File Explorer picker, `[1] ...`, `[0]` start blank without a resume). Then choose which **Browser App** to launch (Google Chrome, Brave, Microsoft Edge, or custom path) and pick **`[0] Start FRESH Blank Browser Profile from Scratch`** (recommended on a new PC so you log in with your own Google account cleanly) or an existing signed-in Chrome profile on your computer.
+   If `resume.pdf` isn't already in `application\`, `.\setup` lists PDFs found in your `Downloads` / `Documents` (`[M]` Windows File Explorer picker, `[1] ...`, `[0]` start blank without a resume). Then in the **Choose Chrome Browser** prompt, pick **`[0]` Fresh Blank Chrome Session** (recommended on a new PC so you log in with your own Google account cleanly), one of your detected Google Chrome profiles `[1]..`, `[M]` Mobile App Queue Mode, or `[C]` Custom Chrome path.
    *(Optional role variants: `resume_fullstack.pdf`, `resume_frontend.pdf`, `resume_php.pdf`.)*
 2. **Method B — Pick Visually in Chrome (`/profile`)**:
    Skip terminal prompts with `.\setup --non-interactive`, run `.\dashboard`, and open **`http://127.0.0.1:8765/profile`** -> tap **Choose File** to select your PDF through Windows File Explorer, select your Browser App / Profile, or tap **Reset Browser Profile** to start blank from scratch.

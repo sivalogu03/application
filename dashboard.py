@@ -361,7 +361,7 @@ def save_profile_from_editor(
 
         chrome_cfg = dict(prof.get("chrome_profile") or {})
         chrome_mode = str(payload.get("chrome_profile_mode") or chrome_cfg.get("profile_mode") or "fresh").strip().lower()
-        if chrome_mode not in {"fresh", "clone_existing", "auto"}:
+        if chrome_mode not in {"fresh", "clone_existing", "auto", "mobile_app"}:
             chrome_mode = "fresh"
         if "chrome_browser_name" in payload:
             chrome_cfg["browser_name"] = str(payload.get("chrome_browser_name") or "").strip()
@@ -371,8 +371,8 @@ def save_profile_from_editor(
             chrome_cfg["user_data_dir"] = str(payload.get("chrome_user_data_dir") or "").strip()
         chrome_cfg["profile_mode"] = chrome_mode
         if "chrome_profile_directory" in payload:
-            chrome_cfg["profile_directory"] = str(payload.get("chrome_profile_directory") or "").strip() if chrome_mode != "fresh" else ""
-        elif chrome_mode == "fresh":
+            chrome_cfg["profile_directory"] = str(payload.get("chrome_profile_directory") or "").strip() if chrome_mode == "clone_existing" else ""
+        elif chrome_mode in {"fresh", "mobile_app"}:
             chrome_cfg["profile_directory"] = ""
         if "chrome_display_name" in payload:
             chrome_cfg["display_name"] = str(payload.get("chrome_display_name") or "").strip()
@@ -649,7 +649,10 @@ def load_dashboard_state(config: autopilot.AutopilotConfig) -> dict[str, Any]:
     }
     analytics = compute_conversion_analytics(applied_data, profile)
     bname = str(chrome_cfg.get("browser_name") or "Chrome")
-    if str(chrome_cfg.get("profile_mode") or "").lower() == "fresh":
+    c_mode_low = str(chrome_cfg.get("profile_mode") or "").lower()
+    if c_mode_low == "mobile_app":
+        chrome_label = "Mobile Apps + Chrome Queue"
+    elif c_mode_low == "fresh":
         c_mail = str(chrome_cfg.get("email") or "")
         chrome_label = f"{bname} (Fresh: {c_mail})" if c_mail else f"{bname} (Fresh Blank Profile)"
     else:
@@ -658,6 +661,24 @@ def load_dashboard_state(config: autopilot.AutopilotConfig) -> dict[str, Any]:
             or str(chrome_cfg.get("profile_directory") or "")
             or str(chrome_cfg.get("email") or chrome_cfg.get("display_name") or "Fresh Blank Profile")
         )
+
+    mq_doc = (
+        autopilot.load_json(config.mobile_app_queue_path)
+        if config.mobile_app_queue_path.exists()
+        else {"items": [], "quick_search_links": []}
+    )
+    quick_links = list(mq_doc.get("quick_search_links") or [])
+    if not quick_links and profile:
+        quick_links = autopilot.build_mobile_quick_search_links(profile)
+    mq_items_out: list[dict[str, Any]] = []
+    for mq in reversed(list(mq_doc.get("items", []) or [])):
+        if str(mq.get("status") or "QUEUED").upper() in {"APPLIED_IN_APP", "SKIPPED"}:
+            continue
+        mq_copy = dict(mq)
+        mq_copy["resume_rel"] = _safe_rel_artifact(str(mq.get("tailored_resume_pdf") or ""), config.workspace_dir)
+        mq_copy["cover_rel"] = _safe_rel_artifact(str(mq.get("cover_pdf") or ""), config.workspace_dir)
+        mq_copy["prep_brief_rel"] = _safe_rel_artifact(str(mq.get("prep_brief_md") or ""), config.workspace_dir)
+        mq_items_out.append(mq_copy)
 
     return {
         "workspace_dir": str(config.workspace_dir),
@@ -668,8 +689,13 @@ def load_dashboard_state(config: autopilot.AutopilotConfig) -> dict[str, Any]:
         "daemon_pid": pid,
         "daemon_alive": alive,
         "chrome_profile_label": chrome_label,
-        "browsers": autopilot.detect_available_browsers(),
+        "browsers": autopilot.detect_available_browsers(chrome_only=True),
         "chrome_profiles": _list_chrome_profiles(config, profile),
+        "mobile_app_queue": {
+            "quick_search_links": quick_links,
+            "items": mq_items_out[:40],
+            "updated_at": str(mq_doc.get("updated_at") or ""),
+        },
         "human_gate": human_gate,
         "summary_counts": summary_counts,
         "daily_quota": daily_quota,
@@ -1097,6 +1123,12 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <section class="grid-4" id="quota-cards"></section>
   <section class="grid-4" id="telemetry-cards"></section>
 
+  <section class="card" id="mobile-queue-card">
+    <h2>Mobile App Queue (LinkedIn / Naukri / Indeed Apps &amp; Chrome)</h2>
+    <div class="controls" id="mobile-quick-links"></div>
+    <div id="mobile-queue-list" class="sub">Tap Scan Now (or run Start) to queue jobs with tailored PDFs &amp; 1-tap App Apply links.</div>
+  </section>
+
   <section class="card" id="alerts-card">
     <h2>Interview &amp; Assessment Alerts</h2>
     <div id="alerts-list" class="sub">No invites or assessments detected yet.</div>
@@ -1397,6 +1429,72 @@ function renderFollowups() {
       <div class="btn-row"><button class="mini primary" onclick="copyFollowup(${i})">Copy Follow-Up</button></div>
     </div>`).join('');
 }
+function renderMobileQueue() {
+  const mq = STATE.mobile_app_queue || {};
+  const qBox = document.getElementById('mobile-quick-links');
+  const lBox = document.getElementById('mobile-queue-list');
+  const quick = mq.quick_search_links || [];
+  qBox.innerHTML = quick.map(q =>
+    `<a href="${esc(q.url)}" target="_blank"><button type="button" class="mini">${esc(q.app_label)}</button></a>`
+  ).join('') + `<button type="button" class="mini primary" onclick="scanMobileQueueNow()">Scan &amp; Build App Queue Now</button>`;
+
+  const items = mq.items || [];
+  if (!items.length) {
+    lBox.innerHTML = '<div class="sub">No queued mobile-app jobs right now. Use the LinkedIn / Naukri / Indeed App buttons above or tap Scan Now.</div>';
+    return;
+  }
+  lBox.innerHTML = items.map((it, i) => {
+    const docLinks = [
+      it.resume_rel ? `<a href="/artifact?path=${encodeURIComponent(it.resume_rel)}" target="_blank"><button type="button" class="mini">Tailored Resume</button></a>` : '',
+      it.cover_rel ? `<a href="/artifact?path=${encodeURIComponent(it.cover_rel)}" target="_blank"><button type="button" class="mini">Cover PDF</button></a>` : '',
+      it.prep_brief_rel ? `<a href="/artifact?path=${encodeURIComponent(it.prep_brief_rel)}" target="_blank"><button type="button" class="mini">Prep Brief</button></a>` : ''
+    ].join('');
+    return `<div class="alert-item">
+      <div style="flex:1">
+        <span class="pill ok">${esc(it.app_label || 'Mobile App')} · ${esc(it.match_score)}%</span>
+        <strong style="display:block; margin-top:4px">${esc(it.company)} — ${esc(it.title)}</strong>
+        <div class="sub">${esc(it.location)}${it.ats_score_after != null ? ` | ATS: ${esc(it.ats_score_after)}%` : ''} | Status: ${esc(it.status)}</div>
+      </div>
+      <div class="btn-row">
+        <a href="${esc(it.deep_link_url || it.url)}" target="_blank" onclick="notifyOpenApp('${esc(it.id)}', '${esc(it.deep_link_url || it.url)}')"><button type="button" class="mini primary">Open in ${esc(it.app_label || 'App')}</button></a>
+        <button type="button" class="mini" onclick="copyMobAnswers(${i})">Copy Answers</button>
+        ${docLinks}
+        <button type="button" class="mini start" onclick="markMobileQueue('${esc(it.id)}', 'APPLIED')">Mark Applied in App</button>
+        <button type="button" class="mini stop" onclick="markMobileQueue('${esc(it.id)}', 'SKIPPED')">Skip</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+function copyMobAnswers(idx) {
+  const it = ((STATE.mobile_app_queue || {}).items || [])[idx];
+  if (it && it.screening_copy) copyText(it.screening_copy, 'screening answers');
+}
+async function notifyOpenApp(itemId, url) {
+  try {
+    const it = ((STATE.mobile_app_queue || {}).items || []).find(x => x.id === itemId);
+    if (it && it.screening_copy) copyText(it.screening_copy, 'screening answers');
+    await fetch('/api/mobile/open-app', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ id: itemId, url })
+    });
+  } catch (_) {}
+}
+async function scanMobileQueueNow() {
+  showToast('Scanning recent jobs & tailoring PDFs...');
+  const resp = await fetch('/api/mobile/scan-now', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+  const data = await resp.json();
+  showToast(data.ok ? `Queue ready: ${data.newly_queued} new (${data.total_queue} total)` : ('Scan error: ' + (data.error || resp.status)));
+  await loadState();
+}
+async function markMobileQueue(itemId, action) {
+  const resp = await fetch('/api/mobile/mark-applied', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ id: itemId, action })
+  });
+  const data = await resp.json();
+  showToast(data.ok ? (action === 'APPLIED' ? 'Recorded as Applied in CRM!' : 'Skipped') : ('Error: ' + (data.error || resp.status)));
+  await loadState();
+}
 function copyFollowup(idx) { const d = (STATE.followup_drafts || [])[idx]; if (d) copyText('Subject: ' + d.subject + '\\n\\n' + d.body, 'Day ' + d.day_offset + ' follow-up'); }
 async function loadState() {
   const resp = await fetch('/api/state');
@@ -1416,7 +1514,7 @@ async function loadState() {
   filterSel.innerHTML = '<option value="">All Stages</option>' + (STATE.stages || []).map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join('');
   filterSel.value = curVal;
 
-  renderOnboardingBanner(); renderHumanGateBanner(); renderQuotas(); renderTelemetrySummary(); renderAlerts(); renderCrm(); renderOutreach(); renderFollowups();
+  renderOnboardingBanner(); renderHumanGateBanner(); renderQuotas(); renderTelemetrySummary(); renderMobileQueue(); renderAlerts(); renderCrm(); renderOutreach(); renderFollowups();
 }
 loadState();
 setInterval(loadState, 15000);
@@ -1582,6 +1680,13 @@ function pickBrowserApp() {
 }
 function pickChromeProfile() {
   const v = document.getElementById('f-chrome-select').value;
+  if (v === '__mobile_app__') {
+    SELECTED_PROFILE_MODE = 'mobile_app';
+    SELECTED_PROFILE_DIR = '';
+    SELECTED_BROWSER_NAME = 'Mobile Chrome + LinkedIn / Naukri / Indeed Apps';
+    document.getElementById('f-chrome-name').value = '';
+    return;
+  }
   if (v === '__fresh__' || v === '') {
     SELECTED_PROFILE_MODE = 'fresh';
     SELECTED_PROFILE_DIR = '';
@@ -1725,9 +1830,12 @@ async function initEditor() {
   SELECTED_PROFILE_MODE = p.chrome_profile_mode || 'fresh';
   SELECTED_PROFILE_DIR = p.chrome_profile_directory || '';
   const cSel = document.getElementById('f-chrome-select');
-  cSel.innerHTML = '<option value="__fresh__">Start Fresh Blank Profile from Scratch (New Device / Clean Sign-In)</option>' +
+  cSel.innerHTML = '<option value="__fresh__">Start Fresh Blank Chrome Profile from Scratch (New Device / Clean Sign-In)</option>' +
+    '<option value="__mobile_app__">Mobile Chrome + LinkedIn / Naukri / Indeed Apps (One-Tap App Deep-Link Mode)</option>' +
     CHROME_LIST.map((c, idx) => `<option value="${idx}">${c.dir}: ${c.name} (${c.email})</option>`).join('');
-  if (SELECTED_PROFILE_MODE === 'clone_existing' && SELECTED_PROFILE_DIR) {
+  if (SELECTED_PROFILE_MODE === 'mobile_app') {
+    cSel.value = '__mobile_app__';
+  } else if (SELECTED_PROFILE_MODE === 'clone_existing' && SELECTED_PROFILE_DIR) {
     const pIdx = CHROME_LIST.findIndex(c => c.dir === SELECTED_PROFILE_DIR);
     cSel.value = pIdx >= 0 ? String(pIdx) : '__fresh__';
   } else {
@@ -2188,6 +2296,43 @@ def create_dashboard_server(
 
                 if parsed.path == "/api/browser/reset":
                     res = reset_workspace_browser_profile(config, save_lock)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if parsed.path == "/api/mobile/scan-now":
+                    with save_lock:
+                        prof = autopilot.load_json(config.profile_path) if config.profile_path.exists() else {}
+                        if not prof:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Complete setup or upload resume.pdf first."})
+                            return
+                        applied_d = autopilot.load_json(config.applied_jobs_path) if config.applied_jobs_path.exists() else {"applications": []}
+                        r_ref = str(prof.get("resume_file") or "resume.pdf").strip()
+                        r_path = Path(r_ref) if Path(r_ref).is_absolute() else (config.workspace_dir / r_ref)
+                        if not r_path.exists():
+                            r_path = config.base_dir / r_ref
+                        r_style = autopilot.inspect_resume_style(r_path) if r_path.exists() else autopilot.ResumeStyle()
+                        res = autopilot.discover_mobile_app_jobs(prof, applied_d, r_path, r_style, config)
+                    self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                    return
+
+                if parsed.path == "/api/mobile/open-app":
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                    res = autopilot.open_mobile_queue_item(
+                        config,
+                        item_id=str(payload.get("id") or ""),
+                        launch_device_intent=autopilot._is_termux_env(),
+                    )
+                    self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.NOT_FOUND, res)
+                    return
+
+                if parsed.path == "/api/mobile/mark-applied":
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                    with save_lock:
+                        res = autopilot.mark_mobile_queue_item(
+                            config,
+                            item_id=str(payload.get("id") or ""),
+                            action=str(payload.get("action") or "APPLIED"),
+                        )
                     self._send_json(HTTPStatus.OK, res)
                     return
 

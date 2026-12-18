@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
+import hashlib
 import html
 import importlib.util
 import json
@@ -31,12 +33,14 @@ import secrets
 import shutil
 import socket
 import string
+import struct
 import subprocess
 import sys
 import time
 import traceback
 from typing import Any
 from urllib.parse import quote_plus, urljoin, urlparse, urlunparse
+import urllib.error
 import urllib.request
 
 from pypdf import PdfReader
@@ -85,8 +89,14 @@ def _configure_termux_playwright_env() -> str:
     return node_bin
 
 
-def detect_available_browsers(platform_name: str | None = None) -> list[dict[str, str]]:
-    """Return installed Chromium-family browsers detected on Windows, macOS, Termux, or Linux."""
+def detect_available_browsers(
+    platform_name: str | None = None,
+    chrome_only: bool = True,
+) -> list[dict[str, str]]:
+    """
+    Return installed Chrome / Chromium browsers detected on Windows, macOS, Termux, or Linux.
+    By default filters strictly to Chrome/Chromium binaries so setup stays Chrome-only.
+    """
     plat = (platform_name or sys.platform).lower()
     candidates: list[tuple[str, str, list[Path], Path | None]] = []
 
@@ -112,31 +122,32 @@ def detect_available_browsers(platform_name: str | None = None) -> list[dict[str
                 local_app / "Google" / "Chrome Beta" / "User Data",
             ),
             (
-                "brave",
-                "Brave Browser",
-                [
-                    pf / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
-                    pf86 / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
-                    local_app / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
-                ],
-                local_app / "BraveSoftware" / "Brave-Browser" / "User Data",
-            ),
-            (
-                "edge",
-                "Microsoft Edge",
-                [
-                    pf86 / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-                    pf / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-                ],
-                local_app / "Microsoft" / "Edge" / "User Data",
-            ),
-            (
                 "chromium",
                 "Chromium",
                 [local_app / "Chromium" / "Application" / "chrome.exe"],
                 local_app / "Chromium" / "User Data",
             ),
         ]
+        if not chrome_only:
+            candidates.extend(
+                [
+                    (
+                        "brave",
+                        "Brave Browser",
+                        [pf / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe"],
+                        local_app / "BraveSoftware" / "Brave-Browser" / "User Data",
+                    ),
+                    (
+                        "edge",
+                        "Microsoft Edge",
+                        [
+                            pf86 / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                            pf / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                        ],
+                        local_app / "Microsoft" / "Edge" / "User Data",
+                    ),
+                ]
+            )
     elif plat == "darwin":
         home_dir = Path(os.environ.get("HOME") or Path.home())
         app_sup = home_dir / "Library" / "Application Support"
@@ -159,19 +170,24 @@ def detect_available_browsers(platform_name: str | None = None) -> list[dict[str
                 ],
                 app_sup / "Chromium",
             ),
-            (
-                "brave",
-                "Brave Browser",
-                [Path("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser")],
-                app_sup / "BraveSoftware" / "Brave-Browser",
-            ),
-            (
-                "edge",
-                "Microsoft Edge",
-                [Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")],
-                app_sup / "Microsoft Edge",
-            ),
         ]
+        if not chrome_only:
+            candidates.extend(
+                [
+                    (
+                        "brave",
+                        "Brave Browser",
+                        [Path("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser")],
+                        app_sup / "BraveSoftware" / "Brave-Browser",
+                    ),
+                    (
+                        "edge",
+                        "Microsoft Edge",
+                        [Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")],
+                        app_sup / "Microsoft Edge",
+                    ),
+                ]
+            )
     else:
         home_dir = Path(os.environ.get("HOME") or Path.home())
         base_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (home_dir / ".config"))
@@ -204,18 +220,6 @@ def detect_available_browsers(platform_name: str | None = None) -> list[dict[str
                     Path("/usr/bin/chromium-browser"),
                 ],
                 base_cfg / "chromium",
-            ),
-            (
-                "brave",
-                "Brave Browser",
-                [Path("/usr/bin/brave-browser")],
-                base_cfg / "BraveSoftware" / "Brave-Browser",
-            ),
-            (
-                "edge",
-                "Microsoft Edge",
-                [Path("/usr/bin/microsoft-edge")],
-                base_cfg / "microsoft-edge",
             ),
         ]
 
@@ -701,6 +705,7 @@ class AutopilotConfig:
         self.followup_drafts_path = self.logs_dir / "followup_drafts.json"
         self.human_gate_state_path = self.logs_dir / "human_gate_state.json"
         self.prep_practice_state_path = self.logs_dir / "prep_practice_state.json"
+        self.mobile_app_queue_path = self.logs_dir / "mobile_app_queue.json"
 
 
 @dataclass
@@ -6554,6 +6559,822 @@ def _is_tcp_port_free(port: int) -> bool:
         return sock.connect_ex(("127.0.0.1", port)) != 0
 
 
+_PURE_CDP_RESOLVE_FN = r"""(selectorExpr, chainList, matchIndex) => {
+  function splitTopLevel(sel) {
+    const out = [];
+    let cur = '', depthBr = 0, depthPr = 0, quote = '';
+    for (let i = 0; i < sel.length; i++) {
+      const ch = sel[i];
+      if (quote) {
+        cur += ch;
+        if (ch === quote && sel[i - 1] !== '\\') quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+      if (ch === '[') depthBr++;
+      else if (ch === ']' && depthBr > 0) depthBr--;
+      else if (ch === '(') depthPr++;
+      else if (ch === ')' && depthPr > 0) depthPr--;
+      if (ch === ',' && depthBr === 0 && depthPr === 0) {
+        if (cur.trim()) out.push(cur.trim());
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  }
+  function isVis(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    const st = window.getComputedStyle(el);
+    if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
+    const r = el.getBoundingClientRect();
+    return (r.width > 0 && r.height > 0) || el.offsetParent !== null;
+  }
+  function deepQuery(root, css) {
+    const found = [];
+    const seen = new Set();
+    function walk(r) {
+      if (!r || !r.querySelectorAll) return;
+      try {
+        for (const el of r.querySelectorAll(css)) {
+          if (!seen.has(el)) { seen.add(el); found.push(el); }
+        }
+      } catch (_) {}
+      try {
+        for (const node of r.querySelectorAll('*')) {
+          if (node.shadowRoot) walk(node.shadowRoot);
+          if (node.tagName === 'IFRAME') {
+            try { if (node.contentDocument) walk(node.contentDocument); } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    }
+    walk(root);
+    return found;
+  }
+  function queryOneChunk(roots, rawChunk) {
+    let chunk = String(rawChunk || '').trim();
+    if (!chunk) return [];
+    let requireVisible = false;
+    if (chunk.includes(':visible')) {
+      requireVisible = true;
+      chunk = chunk.replace(/:visible\b/g, '').trim() || '*';
+    }
+    const textEqM = chunk.match(/^text\s*=\s*["']?(.+?)["']?$/i);
+    if (textEqM) {
+      const needle = textEqM[1].trim().toLowerCase();
+      const out = [];
+      for (const r of roots) {
+        for (const el of deepQuery(r, 'a,button,[role="button"],span,div,label,h1,h2,h3,p,li')) {
+          const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (txt && txt.includes(needle) && (!requireVisible || isVis(el))) out.push(el);
+        }
+      }
+      return out;
+    }
+    let hasTextNeedle = '';
+    const htM = chunk.match(/:(?:has-text|text)\(\s*["']?([^"')]+)["']?\s*\)/i);
+    if (htM) {
+      hasTextNeedle = htM[1].trim().toLowerCase();
+      chunk = chunk.replace(/:(?:has-text|text)\(\s*["']?[^"')]+["']?\s*\)/ig, '').trim() || '*';
+    }
+    const out = [];
+    const seen = new Set();
+    for (const r of roots) {
+      for (const el of deepQuery(r, chunk)) {
+        if (seen.has(el)) continue;
+        if (hasTextNeedle) {
+          const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (!txt.includes(hasTextNeedle)) continue;
+        }
+        if (requireVisible && !isVis(el)) continue;
+        seen.add(el);
+        out.push(el);
+      }
+    }
+    return out;
+  }
+  function resolveSelector(roots, expr) {
+    const parts = splitTopLevel(expr);
+    const out = [];
+    const seen = new Set();
+    for (const part of parts) {
+      for (const el of queryOneChunk(roots, part)) {
+        if (!seen.has(el)) { seen.add(el); out.push(el); }
+      }
+    }
+    return out;
+  }
+  let current = [document];
+  for (const link of (chainList || [])) {
+    const found = resolveSelector(current, link.selector || '*');
+    if (link.index != null) {
+      current = (found[link.index]) ? [found[link.index]] : [];
+    } else {
+      current = found;
+    }
+    if (!current.length) return [];
+  }
+  const finalList = resolveSelector(current, selectorExpr || '*');
+  if (matchIndex != null) {
+    return finalList[matchIndex] ? [finalList[matchIndex]] : [];
+  }
+  return finalList;
+}"""
+
+
+class _PureCDPWebSocket:
+    """Minimal pure-Python asyncio RFC 6455 WebSocket client for Chrome DevTools Protocol."""
+
+    def __init__(self, ws_url: str) -> None:
+        self.ws_url = ws_url
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+        self._seq = 0
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._recv_task: asyncio.Task[None] | None = None
+        self._send_lock = asyncio.Lock()
+        self.closed = False
+
+    async def connect(self) -> None:
+        parsed = urlparse(self.ws_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        self._reader, self._writer = await asyncio.open_connection(host, port)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        self._writer.write(req)
+        await self._writer.drain()
+        hdr_raw = await asyncio.wait_for(self._reader.readuntil(b"\r\n\r\n"), timeout=10.0)
+        if b"101" not in hdr_raw.split(b"\r\n", 1)[0]:
+            raise RuntimeError(f"CDP WebSocket handshake failed: {hdr_raw[:120]!r}")
+        self._recv_task = asyncio.create_task(self._recv_loop())
+
+    async def _send_frame(self, opcode: int, payload: bytes) -> None:
+        if self._writer is None or self.closed:
+            raise RuntimeError("CDP WebSocket closed")
+        mask_key = os.urandom(4)
+        length = len(payload)
+        hdr = bytearray([0x80 | (opcode & 0x0F)])
+        if length < 126:
+            hdr.append(0x80 | length)
+        elif length < 65536:
+            hdr.append(0x80 | 126)
+            hdr.extend(struct.pack("!H", length))
+        else:
+            hdr.append(0x80 | 127)
+            hdr.extend(struct.pack("!Q", length))
+        hdr.extend(mask_key)
+        masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        async with self._send_lock:
+            self._writer.write(bytes(hdr) + masked)
+            await self._writer.drain()
+
+    async def _read_single_frame(self) -> tuple[bool, int, bytes]:
+        assert self._reader is not None
+        b1, b2 = await self._reader.readexactly(2)
+        fin = bool(b1 & 0x80)
+        opcode = b1 & 0x0F
+        is_masked = bool(b2 & 0x80)
+        length = b2 & 0x7F
+        if length == 126:
+            (length,) = struct.unpack("!H", await self._reader.readexactly(2))
+        elif length == 127:
+            (length,) = struct.unpack("!Q", await self._reader.readexactly(8))
+        mask = await self._reader.readexactly(4) if is_masked else b""
+        data = await self._reader.readexactly(length) if length else b""
+        if is_masked:
+            data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+        return fin, opcode, data
+
+    async def _recv_loop(self) -> None:
+        frag_buf = bytearray()
+        try:
+            while not self.closed and self._reader is not None:
+                fin, opcode, data = await self._read_single_frame()
+                if opcode == 0x8:  # close
+                    break
+                if opcode == 0x9:  # ping -> pong
+                    try:
+                        await self._send_frame(0xA, data)
+                    except Exception:
+                        pass
+                    continue
+                if opcode == 0xA:  # pong
+                    continue
+                if opcode in (0x1, 0x2):
+                    frag_buf = bytearray(data)
+                elif opcode == 0x0:
+                    frag_buf.extend(data)
+                if not fin:
+                    continue
+                msg_txt = frag_buf.decode("utf-8", errors="replace")
+                frag_buf.clear()
+                try:
+                    msg = json.loads(msg_txt)
+                except Exception:
+                    continue
+                msg_id = msg.get("id")
+                if isinstance(msg_id, int):
+                    fut = self._pending.pop(msg_id, None)
+                    if fut is not None and not fut.done():
+                        fut.set_result(msg)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            for fut in list(self._pending.values()):
+                if not fut.done():
+                    fut.set_exception(exc)
+            self._pending.clear()
+        finally:
+            self.closed = True
+
+    async def send(self, method: str, params: dict[str, Any] | None = None, timeout: float = 25.0) -> dict[str, Any]:
+        if self.closed:
+            raise RuntimeError("CDP WebSocket is closed")
+        self._seq += 1
+        seq_id = self._seq
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending[seq_id] = fut
+        payload = json.dumps({"id": seq_id, "method": method, "params": params or {}}).encode("utf-8")
+        try:
+            await self._send_frame(0x1, payload)
+            resp = await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            self._pending.pop(seq_id, None)
+        if "error" in resp:
+            err = resp["error"]
+            raise RuntimeError(f"CDP {method} error: {err.get('message', err)}")
+        return dict(resp.get("result") or {})
+
+    async def close(self) -> None:
+        self.closed = True
+        if self._recv_task is not None:
+            self._recv_task.cancel()
+            try:
+                await self._recv_task
+            except BaseException:
+                pass
+        if self._writer is not None:
+            try:
+                self._writer.close()
+            except Exception:
+                pass
+
+
+class _PureCDPLocator:
+    """Playwright-compatible async Locator backed cleanly by Chrome DevTools Protocol."""
+
+    def __init__(
+        self,
+        page: "_PureCDPPage",
+        selector: str,
+        index: int | None = None,
+        chain: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self._page = page
+        self._selector = selector
+        self._index = index
+        self._chain = list(chain or [])
+
+    @property
+    def first(self) -> "_PureCDPLocator":
+        return _PureCDPLocator(self._page, self._selector, index=0, chain=self._chain)
+
+    def nth(self, idx: int) -> "_PureCDPLocator":
+        return _PureCDPLocator(self._page, self._selector, index=int(idx), chain=self._chain)
+
+    def locator(self, sub_selector: str) -> "_PureCDPLocator":
+        new_chain = [*self._chain, {"selector": self._selector, "index": self._index}]
+        return _PureCDPLocator(self._page, sub_selector, index=None, chain=new_chain)
+
+    def _effective_index(self) -> int:
+        return 0 if self._index is None else self._index
+
+    async def _call_matched(self, action_js: str, extra_arg: Any = None) -> Any:
+        wrapped = (
+            f"(__p) => {{"
+            f"  const __resolve = ({_PURE_CDP_RESOLVE_FN});"
+            f"  const __els = __resolve(__p.sel, __p.chain, __p.idx);"
+            f"  const __act = ({action_js});"
+            f"  return __act(__els, __p.arg);"
+            f"}}"
+        )
+        return await self._page.evaluate(
+            wrapped,
+            {"sel": self._selector, "chain": self._chain, "idx": self._index, "arg": extra_arg},
+        )
+
+    async def _resolve_object_id(self) -> str:
+        idx = self._effective_index()
+        wrapped = (
+            f"(function(){{"
+            f"  const __resolve = ({_PURE_CDP_RESOLVE_FN});"
+            f"  const __els = __resolve({json.dumps(self._selector)}, {json.dumps(self._chain)}, {json.dumps(idx)});"
+            f"  return __els[0] || null;"
+            f"}})()"
+        )
+        ws = await self._page._ensure_ws()
+        res = await ws.send("Runtime.evaluate", {"expression": wrapped, "returnByValue": False, "awaitPromise": True})
+        obj = res.get("result") or {}
+        obj_id = str(obj.get("objectId") or "")
+        if not obj_id or obj.get("subtype") == "null":
+            raise RuntimeError(f"Locator element not found for selector: {self._selector}[{idx}]")
+        return obj_id
+
+    async def count(self) -> int:
+        val = await self._call_matched("(els) => els.length")
+        return int(val or 0)
+
+    async def is_visible(self) -> bool:
+        val = await self._call_matched(
+            """(els) => {
+              const el = els[0];
+              if (!el) return false;
+              const st = window.getComputedStyle(el);
+              if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
+              const r = el.getBoundingClientRect();
+              return (r.width > 0 && r.height > 0) || el.offsetParent !== null;
+            }"""
+        )
+        return bool(val)
+
+    async def is_enabled(self) -> bool:
+        val = await self._call_matched(
+            """(els) => {
+              const el = els[0];
+              if (!el) return false;
+              return !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+            }"""
+        )
+        return bool(val)
+
+    async def inner_text(self) -> str:
+        val = await self._call_matched("(els) => els[0] ? String(els[0].innerText || '') : ''")
+        return str(val or "")
+
+    async def text_content(self) -> str:
+        val = await self._call_matched("(els) => els[0] ? String(els[0].textContent || '') : ''")
+        return str(val or "")
+
+    async def click(self, timeout: float = 5000) -> None:
+        _ = timeout
+        ok = await self._call_matched(
+            """(els) => {
+              const el = els[0];
+              if (!el) return false;
+              try { el.scrollIntoView({block: 'center', inline: 'center'}); } catch (_) {}
+              try { el.focus(); } catch (_) {}
+              try { el.click(); return true; } catch (_) {}
+              try {
+                el.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, view: window}));
+                return true;
+              } catch (_) { return false; }
+            }"""
+        )
+        if not ok:
+            raise RuntimeError(f"Element not found for click: {self._selector}")
+        await asyncio.sleep(0.08)
+
+    async def fill(self, value: str) -> None:
+        ok = await self._call_matched(
+            """(els, val) => {
+              const el = els[0];
+              if (!el) return false;
+              try { el.scrollIntoView({block: 'center'}); } catch (_) {}
+              try { el.focus(); } catch (_) {}
+              const tag = (el.tagName || '').toLowerCase();
+              const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+              if (desc && desc.set) desc.set.call(el, String(val));
+              else el.value = String(val);
+              el.dispatchEvent(new Event('input', {bubbles: true}));
+              el.dispatchEvent(new Event('change', {bubbles: true}));
+              return true;
+            }""",
+            str(value),
+        )
+        if not ok:
+            raise RuntimeError(f"Element not found for fill: {self._selector}")
+
+    async def evaluate(self, expr: str, arg: Any = None) -> Any:
+        obj_id = await self._resolve_object_id()
+        ws = await self._page._ensure_ws()
+        fn_decl = f"function(__arg) {{ const __fn = ({expr}); return (typeof __fn === 'function') ? __fn(this, __arg) : __fn; }}"
+        args_list = [{"value": arg}] if arg is not None else []
+        res = await ws.send(
+            "Runtime.callFunctionOn",
+            {
+                "objectId": obj_id,
+                "functionDeclaration": fn_decl,
+                "arguments": args_list,
+                "awaitPromise": True,
+                "returnByValue": True,
+            },
+        )
+        exc = res.get("exceptionDetails")
+        if exc:
+            raise RuntimeError(f"CDP locator.evaluate failed: {exc}")
+        return (res.get("result") or {}).get("value")
+
+    async def set_input_files(self, files: str | list[str]) -> None:
+        file_list = [str(Path(f).resolve()) for f in (files if isinstance(files, (list, tuple)) else [files])]
+        obj_id = await self._resolve_object_id()
+        ws = await self._page._ensure_ws()
+        await ws.send("DOM.enable")
+        await ws.send("DOM.getDocument", {"depth": 0})
+        node_res = await ws.send("DOM.requestNode", {"objectId": obj_id})
+        node_id = int(node_res.get("nodeId") or 0)
+        if node_id <= 0:
+            raise RuntimeError(f"Could not resolve DOM nodeId for file input: {self._selector}")
+        await ws.send("DOM.setFileInputFiles", {"files": file_list, "nodeId": node_id})
+        await ws.send(
+            "Runtime.callFunctionOn",
+            {
+                "objectId": obj_id,
+                "functionDeclaration": "function(){ this.dispatchEvent(new Event('input', {bubbles:true})); this.dispatchEvent(new Event('change', {bubbles:true})); }",
+            },
+        )
+
+
+class _PureCDPPage:
+    """Minimal Playwright Page implementation communicating directly over Chrome DevTools WebSocket."""
+
+    def __init__(self, context: "_PureCDPContext", target_id: str, ws_url: str, initial_url: str = "about:blank") -> None:
+        self._context = context
+        self._target_id = target_id
+        self._ws_url = ws_url
+        self._url = initial_url
+        self._closed = False
+        self._ws: _PureCDPWebSocket | None = None
+        self._dom_enabled = False
+
+    @property
+    def url(self) -> str:
+        return self._url
+
+    @property
+    def main_frame(self) -> "_PureCDPPage":
+        return self
+
+    @property
+    def frames(self) -> list["_PureCDPPage"]:
+        return [self]
+
+    def is_closed(self) -> bool:
+        return self._closed
+
+    async def _ensure_ws(self) -> _PureCDPWebSocket:
+        if self._closed:
+            raise RuntimeError("Target page has been closed")
+        if self._ws is None or self._ws.closed:
+            self._ws = _PureCDPWebSocket(self._ws_url)
+            await self._ws.connect()
+            await self._ws.send("Page.enable")
+            await self._ws.send("Runtime.enable")
+        return self._ws
+
+    async def _refresh_url(self) -> str:
+        try:
+            u = await self.evaluate("() => window.location.href")
+            if isinstance(u, str) and u:
+                self._url = u
+        except Exception:
+            pass
+        return self._url
+
+    async def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: float = 30000) -> None:
+        ws = await self._ensure_ws()
+        res = await ws.send("Page.navigate", {"url": url}, timeout=max(5.0, timeout / 1000.0))
+        if res.get("errorText"):
+            raise RuntimeError(f"Navigation to {url} failed: {res['errorText']}")
+        self._url = url
+        target_states = {"interactive", "complete"} if wait_until == "domcontentloaded" else {"complete"}
+        deadline = time.monotonic() + max(2.0, timeout / 1000.0)
+        while time.monotonic() < deadline:
+            try:
+                st = await self.evaluate("() => ({ready: document.readyState, href: window.location.href})")
+                if isinstance(st, dict):
+                    if st.get("href"):
+                        self._url = str(st["href"])
+                    if st.get("ready") in target_states:
+                        break
+            except Exception:
+                pass
+            await asyncio.sleep(0.15)
+        if wait_until == "networkidle":
+            await asyncio.sleep(0.45)
+        await self._refresh_url()
+
+    async def go_back(self, timeout: float = 15000) -> None:
+        _ = timeout
+        await self.evaluate("() => window.history.back()")
+        await asyncio.sleep(0.4)
+        await self._refresh_url()
+
+    async def set_content(self, html_str: str) -> None:
+        ws = await self._ensure_ws()
+        tree = await ws.send("Page.getFrameTree")
+        frame_id = ((tree.get("frameTree") or {}).get("frame") or {}).get("id")
+        if frame_id:
+            await ws.send("Page.setDocumentContent", {"frameId": frame_id, "html": html_str})
+        else:
+            await self.goto("data:text/html;charset=utf-8," + quote_plus(html_str))
+        await self._refresh_url()
+
+    async def content(self) -> str:
+        val = await self.evaluate("() => document.documentElement ? document.documentElement.outerHTML : ''")
+        return str(val or "")
+
+    async def evaluate(self, expr: str, arg: Any = None) -> Any:
+        ws = await self._ensure_ws()
+        wrapped = (
+            f"(function(__arg){{"
+            f"  const __fn = ({expr});"
+            f"  return (typeof __fn === 'function') ? __fn(__arg) : __fn;"
+            f"}})({json.dumps(arg)})"
+        )
+        res = await ws.send(
+            "Runtime.evaluate",
+            {"expression": wrapped, "awaitPromise": True, "returnByValue": True},
+        )
+        exc = res.get("exceptionDetails")
+        if exc:
+            desc = ((exc.get("exception") or {}).get("description")) or exc.get("text") or str(exc)
+            raise RuntimeError(f"CDP evaluate error: {desc}")
+        return (res.get("result") or {}).get("value")
+
+    async def wait_for_timeout(self, ms: float) -> None:
+        await asyncio.sleep(max(0.0, float(ms) / 1000.0))
+
+    async def wait_for_load_state(self, state: str = "load", timeout: float = 15000) -> None:
+        target_states = {"interactive", "complete"} if state == "domcontentloaded" else {"complete"}
+        deadline = time.monotonic() + max(1.0, float(timeout) / 1000.0)
+        while time.monotonic() < deadline:
+            try:
+                ready = await self.evaluate("() => document.readyState")
+                if ready in target_states:
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(0.15)
+        if state == "networkidle":
+            await asyncio.sleep(0.4)
+        await self._refresh_url()
+
+    async def wait_for_selector(self, selector: str, timeout: float = 10000) -> _PureCDPLocator:
+        deadline = time.monotonic() + max(0.5, float(timeout) / 1000.0)
+        loc = self.locator(selector)
+        while time.monotonic() < deadline:
+            try:
+                if await loc.count() > 0:
+                    return loc.first
+            except Exception:
+                pass
+            await asyncio.sleep(0.15)
+        raise TimeoutError(f"Timeout waiting for selector: {selector}")
+
+    def locator(self, selector: str) -> _PureCDPLocator:
+        return _PureCDPLocator(self, selector)
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._ws is not None:
+            await self._ws.close()
+        self._context._http_json(f"/json/close/{self._target_id}", method="GET")
+
+
+class _PureExpectPageContextManager:
+    """Async context manager emulating context.expect_page(timeout=...) via CDP /json/list."""
+
+    def __init__(self, context: "_PureCDPContext", timeout: float = 4000) -> None:
+        self._context = context
+        self._timeout = max(0.5, float(timeout) / 1000.0)
+        self._before_ids: set[str] = set()
+        self._future: asyncio.Future[_PureCDPPage] | None = None
+
+    @property
+    def value(self) -> asyncio.Future[_PureCDPPage]:
+        assert self._future is not None
+        return self._future
+
+    async def __aenter__(self) -> "_PureExpectPageContextManager":
+        self._before_ids = {t["id"] for t in self._context._raw_page_targets()}
+        self._future = asyncio.get_running_loop().create_future()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        _ = exc_type, exc, tb
+        if self._future is None or self._future.done():
+            return
+        deadline = time.monotonic() + self._timeout
+        while time.monotonic() < deadline:
+            for t in self._context._raw_page_targets():
+                tid = t.get("id", "")
+                if tid and tid not in self._before_ids:
+                    page = self._context._wrap_target(t)
+                    if not self._future.done():
+                        self._future.set_result(page)
+                    return
+            await asyncio.sleep(0.15)
+        if not self._future.done():
+            self._future.set_exception(TimeoutError("Timed out waiting for popup page over CDP"))
+
+
+class _PureCDPContext:
+    """Minimal BrowserContext communicating over Chrome DevTools HTTP + Page WebSockets."""
+
+    def __init__(self, browser: "_PureCDPBrowser", base_http_url: str) -> None:
+        self._browser = browser
+        self._base_url = base_http_url.rstrip("/")
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._pages_by_id: dict[str, _PureCDPPage] = {}
+
+    def _http_json(self, path: str, method: str = "GET") -> Any:
+        url = f"{self._base_url}{path}"
+        req = urllib.request.Request(url, method=method)
+        try:
+            with self._opener.open(req, timeout=4.0) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw) if raw.strip().startswith(("{", "[")) else raw
+        except urllib.error.HTTPError as he:
+            if method == "PUT" and he.code == 405:
+                return self._http_json(path, method="GET")
+            return None
+        except Exception:
+            return None
+
+    def _raw_page_targets(self) -> list[dict[str, Any]]:
+        data = self._http_json("/json/list", method="GET")
+        if not isinstance(data, list):
+            return []
+        return [
+            t for t in data
+            if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl")
+        ]
+
+    def _wrap_target(self, target: dict[str, Any]) -> _PureCDPPage:
+        tid = str(target["id"])
+        existing = self._pages_by_id.get(tid)
+        if existing is not None and not existing.is_closed():
+            if target.get("url"):
+                existing._url = str(target["url"])
+            return existing
+        page = _PureCDPPage(
+            context=self,
+            target_id=tid,
+            ws_url=str(target["webSocketDebuggerUrl"]),
+            initial_url=str(target.get("url") or "about:blank"),
+        )
+        self._pages_by_id[tid] = page
+        return page
+
+    @property
+    def pages(self) -> list[_PureCDPPage]:
+        return [self._wrap_target(t) for t in self._raw_page_targets()]
+
+    async def new_page(self) -> _PureCDPPage:
+        target = self._http_json("/json/new?about:blank", method="PUT")
+        if not isinstance(target, dict) or not target.get("webSocketDebuggerUrl"):
+            raise RuntimeError(f"Failed to open new CDP tab at {self._base_url}")
+        return self._wrap_target(target)
+
+    def expect_page(self, timeout: float = 4000) -> _PureExpectPageContextManager:
+        return _PureExpectPageContextManager(self, timeout=timeout)
+
+    async def close(self) -> None:
+        for pg in list(self._pages_by_id.values()):
+            if pg._ws is not None:
+                await pg._ws.close()
+        self._pages_by_id.clear()
+
+
+class _PureCDPBrowser:
+    """Pure-Python Browser wrapper exposing Playwright-compatible contexts over CDP."""
+
+    def __init__(self, cdp_http_url: str, owns_process: subprocess.Popen[Any] | None = None) -> None:
+        self._base_url = cdp_http_url.rstrip("/")
+        self._owns_process = owns_process
+        self._default_context = _PureCDPContext(self, self._base_url)
+
+    @property
+    def contexts(self) -> list[_PureCDPContext]:
+        return [self._default_context]
+
+    async def new_context(self) -> _PureCDPContext:
+        return self._default_context
+
+    async def close(self) -> None:
+        await self._default_context.close()
+        if self._owns_process is not None:
+            try:
+                self._owns_process.terminate()
+            except Exception:
+                pass
+
+
+class _PureCDPChromiumLauncher:
+    """Drop-in replacement for playwright.chromium using Pure-Python WebSocket CDP (zero Node.js)."""
+
+    async def connect_over_cdp(self, cdp_url: str, timeout: float = 5000) -> _PureCDPBrowser:
+        _ = timeout
+        if not _is_cdp_endpoint_chrome(cdp_url):
+            raise RuntimeError(f"Chrome CDP endpoint not reachable at {cdp_url}")
+        return _PureCDPBrowser(cdp_url)
+
+    async def launch_persistent_context(
+        self,
+        user_data_dir: str,
+        headless: bool = True,
+        args: list[str] | None = None,
+        viewport: dict[str, int] | None = None,
+        timeout: float = 20000,
+        executable_path: str = "",
+        channel: str = "",
+    ) -> _PureCDPContext:
+        _ = viewport, channel
+        exe = executable_path or default_chrome_executable_path()
+        if not exe or not Path(exe).exists():
+            raise RuntimeError("No Chrome/Chromium executable found for pure-CDP launch.")
+        chosen_port = 9222
+        for p_num in range(9222, 9260):
+            if _is_tcp_port_free(p_num):
+                chosen_port = p_num
+                break
+        cmd = [
+            exe,
+            f"--user-data-dir={user_data_dir}",
+            "--profile-directory=Default",
+            f"--remote-debugging-port={chosen_port}",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]
+        if headless:
+            cmd.extend(["--headless=new", "--disable-gpu", "--disable-gpu-sandbox", "--no-sandbox", "--window-size=1366,860"])
+        if _is_termux_env() or sys.platform.startswith("linux"):
+            for extra in ("--no-sandbox", "--disable-dev-shm-usage", "--disable-setuid-sandbox", "--no-zygote"):
+                if extra not in cmd:
+                    cmd.append(extra)
+        if args:
+            cmd.extend(args)
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        cdp_url = f"http://127.0.0.1:{chosen_port}"
+        deadline = time.monotonic() + max(5.0, timeout / 1000.0)
+        while time.monotonic() < deadline:
+            if _is_cdp_endpoint_chrome(cdp_url):
+                br = _PureCDPBrowser(cdp_url, owns_process=proc)
+                return br._default_context
+            if proc.poll() is not None:
+                break
+            await asyncio.sleep(0.3)
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        raise RuntimeError(f"Browser failed to open pure CDP at {cdp_url}")
+
+
+class _PureCDPPlaywright:
+    """Async context manager drop-in replacement for async_playwright() on Termux/driverless hosts."""
+
+    def __init__(self) -> None:
+        self.chromium = _PureCDPChromiumLauncher()
+
+    async def __aenter__(self) -> "_PureCDPPlaywright":
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        _ = exc_type, exc, tb
+        return None
+
+
 def _is_cdp_claimed_by_other_workspace(config: AutopilotConfig, cdp_url: str, profile_mode: str = "auto") -> bool:
     """Return True if another workspace actively claims cdp_url with a different user_data_dir."""
     norm_target = cdp_url.rstrip("/").lower()
@@ -6727,13 +7548,17 @@ async def _launch_persistent_context(
         "--no-default-browser-check",
     ]
     if use_headless:
-        chrome_cmd.extend(["--headless=new", "--disable-gpu", "--window-size=1366,860"])
+        chrome_cmd.extend(["--headless=new", "--disable-gpu", "--disable-gpu-sandbox", "--no-sandbox", "--window-size=1366,860"])
     else:
         chrome_cmd.append("--start-maximized")
     if sys.platform.startswith("linux"):
-        chrome_cmd.extend(["--no-sandbox", "--disable-dev-shm-usage"])
+        for lx_flag in ("--no-sandbox", "--disable-dev-shm-usage"):
+            if lx_flag not in chrome_cmd:
+                chrome_cmd.append(lx_flag)
     if _is_termux_env():
-        chrome_cmd.extend(["--disable-setuid-sandbox", "--no-zygote", "--disable-gpu-sandbox"])
+        for tx_flag in ("--disable-setuid-sandbox", "--no-zygote", "--disable-gpu-sandbox"):
+            if tx_flag not in chrome_cmd:
+                chrome_cmd.append(tx_flag)
 
     config.logs_dir.mkdir(parents=True, exist_ok=True)
     chrome_launch_log = config.logs_dir / "chrome_launch.log"
@@ -8173,52 +8998,532 @@ async def _sleep_with_stop_check(seconds: float, flag_path: Path) -> str:
     return read_run_state(flag_path)
 
 
-async def run_autopilot_async(config: AutopilotConfig, now_override: datetime | None = None) -> dict[str, Any]:
-    """Run the resilient 5-minute Playwright async autopilot loop until run_state.flag is STOPPED."""
-    pw_node = _configure_termux_playwright_env()
-    if _is_termux_env() and not pw_node:
-        msg = (
-            "Android Termux requires Node.js for Playwright Chromium automation. "
-            "Run 'pkg install -y nodejs chromium' (or './install.sh') and try again."
-        )
-        log_event(f"FATAL: {msg}", config)
-        raise RuntimeError(msg)
-    from playwright.async_api import async_playwright
+def build_mobile_quick_search_links(profile: dict[str, Any]) -> list[dict[str, str]]:
+    """Build 1-tap HTTPS universal deep-links that open LinkedIn, Naukri, and Indeed apps on filtered Today searches."""
+    roles = [str(r).strip() for r in (profile.get("target_roles") or []) if str(r).strip()]
+    kws = [str(k).strip() for k in ((profile.get("search_config") or {}).get("keywords") or []) if str(k).strip()]
+    cities = [str(c).strip() for c in (profile.get("target_locations") or []) if str(c).strip()]
+    primary_kw = roles[0] if roles else (kws[0] if kws else str(profile.get("headline") or "Jobs").strip())
+    primary_city = cities[0] if cities else str(profile.get("city") or "India").strip()
 
-    is_running, initial_state = ensure_running(config.run_state_path)
-    if not is_running and initial_state == "STOPPED":
-        log_event("run_state.flag is STOPPED; exiting.", config)
-        return {"status": "HALTED", "reason": "run_state.flag is STOPPED", "cycles": []}
+    kw_q = quote_plus(primary_kw)
+    city_q = quote_plus(primary_city)
+    role_slug = slugify(primary_kw, max_len=40).replace("_", "-")
+    city_slug = slugify(primary_city, max_len=30).replace("_", "-")
+    return [
+        {
+            "app_label": "LinkedIn App",
+            "portal": "linkedin",
+            "title": f"Search '{primary_kw}' in {primary_city} (Past 24h)",
+            "url": f"https://www.linkedin.com/jobs/search/?keywords={kw_q}&location={city_q}&f_TPR=r86400&sortBy=DD",
+        },
+        {
+            "app_label": "Naukri App",
+            "portal": "naukri",
+            "title": f"Search '{primary_kw}' in {primary_city} (Fresh)",
+            "url": f"https://www.naukri.com/{role_slug}-jobs-in-{city_slug}?jobAge=1",
+        },
+        {
+            "app_label": "Indeed App",
+            "portal": "indeed",
+            "title": f"Search '{primary_kw}' in {primary_city} (Last 24h)",
+            "url": f"https://in.indeed.com/jobs?q={kw_q}&l={city_q}&fromage=1&sort=date",
+        },
+    ]
 
-    if not config.profile_path.exists():
-        hint = f" --user {config.user_name}" if config.user_name else ""
-        raise FileNotFoundError(
-            f"candidate_profile.json not found at {config.profile_path}. Run '.\\setup{hint}' first."
+
+def _detect_mobile_app_target(source: str, url: str) -> tuple[str, str]:
+    """Map job URL or source string to its native mobile app target label and normalized portal key."""
+    low = f"{source} {url}".lower()
+    if "linkedin" in low:
+        return "LinkedIn App", "linkedin"
+    if "naukri" in low:
+        return "Naukri App", "naukri"
+    if "indeed" in low:
+        return "Indeed App", "indeed"
+    return "Chrome / Career Site", "corporate"
+
+
+def _build_screening_copy_sheet(profile: dict[str, Any], job: dict[str, Any]) -> str:
+    """Build concise, clipboard-ready screening answers & pitch grounded in candidate_profile.json."""
+    sa = profile.get("screening_answers") or {}
+    name = str(profile.get("name") or "").strip()
+    email = str(profile.get("email") or "").strip()
+    phone = str(profile.get("phone") or "").strip()
+    city = str(profile.get("city") or profile.get("current_location") or "").strip()
+    years = profile.get("years_of_experience") or sa.get("total_experience_years") or ""
+    notice = str(sa.get("notice_period") or profile.get("notice_period") or "Immediate / 15-30 days negotiable").strip()
+    curr_ctc = str(sa.get("current_ctc") or "").strip() or "Negotiable"
+    exp_ctc = str(sa.get("expected_ctc_range") or sa.get("expected_ctc") or "Negotiable").strip()
+    pitch = (
+        synthesize_grounded_fallback_answer(
+            "Why do you want to join and what is your relevant experience?",
+            profile,
+            field_type="textarea",
+            job_context=job,
         )
-    profile = load_json(config.profile_path)
-    applied_data = load_json(config.applied_jobs_path) if config.applied_jobs_path.exists() else {"applications": []}
-    raw_resume_ref = str(profile.get("resume_file", "resume.pdf") or "resume.pdf").strip()
-    if Path(raw_resume_ref).is_absolute():
-        resume_path = Path(raw_resume_ref)
-    else:
-        ws_resume = config.workspace_dir / raw_resume_ref
-        resume_path = ws_resume if (ws_resume.exists() or config.workspace_dir != config.base_dir) else (config.base_dir / raw_resume_ref)
-    if not resume_path.exists():
-        raise FileNotFoundError(f"Resume PDF not found at {resume_path}")
-    resume_style = inspect_resume_style(resume_path)
+        or ""
+    )
+    lines = [
+        f"Name: {name}",
+        f"Email: {email} | Phone: {phone}",
+        f"Location: {city} (Open to relocate: {sa.get('willing_to_relocate', 'Yes')})",
+        f"Total Experience: {years} years | Notice Period: {notice}",
+        f"Current CTC: {curr_ctc} | Expected CTC: {exp_ctc}",
+        "",
+        f"Tailored Pitch:\n{pitch}",
+    ]
+    return "\n".join(lines).strip()
+
+
+def _send_termux_job_notification(title: str, content: str, open_url: str = "") -> bool:
+    """Send Android notification via Termux:API when available."""
+    if not shutil.which("termux-notification"):
+        return False
+    cmd = ["termux-notification", "--id", "jobpilot-mobile-queue", "--title", title[:100], "--content", content[:300]]
+    if open_url:
+        cmd.extend(["--action", f"termux-open-url {shlex.quote(open_url)}" if hasattr(shlex_mod := __import__("shlex"), "quote") else f"termux-open-url '{open_url}'"])
+    try:
+        subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        return True
+    except Exception:
+        return False
+
+
+def _copy_text_to_android_clipboard(text: str) -> bool:
+    """Copy text to device clipboard on Android Termux when termux-clipboard-set is installed."""
+    if not text or not shutil.which("termux-clipboard-set"):
+        return False
+    try:
+        subprocess.run(
+            ["termux-clipboard-set"],
+            input=text,
+            text=True,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _launch_mobile_deep_link(url: str) -> bool:
+    """Open universal job URL directly inside Android LinkedIn/Naukri/Indeed app or mobile browser."""
+    if not url:
+        return False
+    if shutil.which("termux-open-url"):
+        try:
+            subprocess.run(["termux-open-url", url], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            return True
+        except Exception:
+            pass
+    if shutil.which("am"):
+        try:
+            subprocess.run(
+                ["am", "start", "-a", "android.intent.action.VIEW", "-d", url],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def _fetch_mobile_http_listings(profile: dict[str, Any], config: AutopilotConfig) -> list[dict[str, Any]]:
+    """Fetch recent jobs via lightweight HTTP endpoints (LinkedIn Guest API, Indeed HTML, Remotive, & incoming_jobs.json)."""
+    results: list[dict[str, Any]] = []
+    if config.incoming_jobs_path.exists():
+        try:
+            raw_in = load_json(config.incoming_jobs_path)
+            jobs_list = raw_in.get("jobs", raw_in) if isinstance(raw_in, dict) else raw_in
+            if isinstance(jobs_list, list):
+                results.extend(j for j in jobs_list if isinstance(j, dict))
+        except Exception:
+            pass
+
+    roles = [str(r).strip() for r in (profile.get("target_roles") or []) if str(r).strip()]
+    kws = [str(k).strip() for k in ((profile.get("search_config") or {}).get("keywords") or []) if str(k).strip()]
+    cities = [str(c).strip() for c in (profile.get("target_locations") or []) if str(c).strip()] or [""]
+    search_terms = list(dict.fromkeys([*roles[:2], *kws[:2]]))[:2] or [str(profile.get("headline") or "").strip()]
+    search_terms = [t for t in search_terms if t]
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    for kw in search_terms:
+        for city in cities[:2]:
+            li_url = f"https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?keywords={quote_plus(kw)}&location={quote_plus(city)}&f_TPR=r86400&start=0"
+            try:
+                req = urllib.request.Request(li_url, headers=headers)
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    body = resp.read().decode("utf-8", errors="replace")
+                blocks = re.findall(r"<li\b[^>]*>(.*?)</li>", body, re.S | re.I)
+                for blk in blocks[:12]:
+                    link_m = re.search(r'href="(https://[^"]*linkedin\.com/jobs/view/[^"?\s]+)', blk, re.I)
+                    title_m = re.search(r'class="base-search-card__title[^"]*"[^>]*>(.*?)</h', blk, re.S | re.I)
+                    comp_m = re.search(r'class="base-search-card__subtitle[^"]*"[^>]*>(.*?)</h', blk, re.S | re.I)
+                    loc_m = re.search(r'class="job-search-card__location[^"]*"[^>]*>(.*?)</span>', blk, re.S | re.I)
+                    if link_m and title_m:
+                        clean_txt = lambda s: re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s))).strip()
+                        j_title = clean_txt(title_m.group(1))
+                        j_comp = clean_txt(comp_m.group(1)) if comp_m else "Employer"
+                        j_loc = clean_txt(loc_m.group(1)) if loc_m else (city or "India")
+                        results.append(
+                            {
+                                "id": slugify(f"li_mob_{j_comp}_{j_title}", max_len=64),
+                                "source": "linkedin",
+                                "company": j_comp,
+                                "title": j_title,
+                                "location": j_loc,
+                                "url": link_m.group(1),
+                                "apply_url": link_m.group(1),
+                                "posted_hours_ago": 4,
+                                "applicant_count": 5,
+                                "description": f"{j_title} at {j_comp} in {j_loc}",
+                            }
+                        )
+            except Exception:
+                pass
+
+    if profile.get("allow_remote"):
+        for kw in search_terms[:1]:
+            try:
+                req = urllib.request.Request(f"https://remotive.com/api/remote-jobs?search={quote_plus(kw)}&limit=8", headers=headers)
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    rm_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                for rj in (rm_data.get("jobs") or [])[:8]:
+                    if not isinstance(rj, dict):
+                        continue
+                    results.append(
+                        {
+                            "id": f"remotive_{rj.get('id', '')}",
+                            "source": "corporate",
+                            "company": str(rj.get("company_name") or "Remote Employer"),
+                            "title": str(rj.get("title") or kw),
+                            "location": str(rj.get("candidate_required_location") or "Remote"),
+                            "url": str(rj.get("url") or ""),
+                            "apply_url": str(rj.get("url") or ""),
+                            "posted_hours_ago": 6,
+                            "applicant_count": 8,
+                            "description": re.sub(r"<[^>]+>", " ", str(rj.get("description") or ""))[:1500],
+                        }
+                    )
+            except Exception:
+                pass
+
+    return results
+
+
+def discover_mobile_app_jobs(
+    profile: dict[str, Any],
+    applied_data: dict[str, Any],
+    resume_path: Path,
+    resume_style: ResumeStyle,
+    config: AutopilotConfig,
+    now_override: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Scan recent jobs without desktop Chrome, tailor ATS resume/cover PDFs + prep brief +
+    clipboard-ready screening answers, and populate logs/mobile_app_queue.json for one-tap
+    applying inside LinkedIn / Naukri / Indeed mobile apps or Android Chrome.
+    """
+    now_utc = (now_override or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now_local = now_utc.astimezone()
+    applied_records = list(applied_data.get("applications", []) or [])
+
+    existing_queue_doc = load_json(config.mobile_app_queue_path) if config.mobile_app_queue_path.exists() else {"items": []}
+    queue_items: list[dict[str, Any]] = list(existing_queue_doc.get("items", []) or [])
+    known_urls = {normalize_url(str(it.get("url") or "")) for it in queue_items if it.get("url")}
+    known_cr = {(slugify(str(it.get("company") or "")), slugify(str(it.get("title") or ""))) for it in queue_items}
+
+    raw_jobs = _fetch_mobile_http_listings(profile, config)
+    newly_queued = 0
+    for job in raw_jobs:
+        ev = evaluate_job(job, profile, applied_records, now_utc)
+        if not ev.eligible:
+            continue
+        cr_key = (slugify(ev.company), slugify(ev.title))
+        norm_u = normalize_url(ev.url)
+        if (norm_u and norm_u in known_urls) or cr_key in known_cr:
+            continue
+
+        job_slug = slugify(f"{ev.company}_{ev.title}", max_len=56)
+        job_dir = config.applications_dir / job_slug
+        job_dir.mkdir(parents=True, exist_ok=True)
+        tailored_pdf = job_dir / "tailored_resume.pdf"
+        cover_pdf = job_dir / "cover.pdf"
+        prep_md = job_dir / "prep_brief.md"
+
+        try:
+            ats_info = optimize_tailored_resume_ats(profile, job, ev, resume_style, tailored_pdf)
+        except Exception:
+            ats_info = {"ats_score_before": None, "ats_score_after": None, "injected_keywords": []}
+        try:
+            generate_cover_pdf(profile, job, ev, resume_style, cover_pdf, now_local)
+        except Exception:
+            pass
+        try:
+            generate_prep_brief_md(
+                profile,
+                {
+                    "job_id": ev.job_id,
+                    "company": ev.company,
+                    "title": ev.title,
+                    "location": ev.location,
+                    "url": ev.url,
+                    "matched_skills": ev.matched_skills,
+                },
+                {"company": ev.company, "role": ev.title, "category": "MOBILE_PREP"},
+                prep_md,
+            )
+        except Exception:
+            pass
+
+        app_label, portal_key = _detect_mobile_app_target(ev.source, ev.url)
+        screening_copy = _build_screening_copy_sheet(profile, job)
+        queue_entry = {
+            "id": ev.job_id or f"mob_{job_slug}",
+            "job_id": ev.job_id,
+            "company": ev.company,
+            "title": ev.title,
+            "location": ev.location,
+            "source": ev.source,
+            "portal": portal_key,
+            "app_label": app_label,
+            "url": ev.url,
+            "deep_link_url": ev.url,
+            "match_score": round(ev.match_score, 1),
+            "ats_score_before": ats_info.get("ats_score_before"),
+            "ats_score_after": ats_info.get("ats_score_after"),
+            "matched_skills": ev.matched_skills,
+            "tailored_resume_pdf": str(tailored_pdf) if tailored_pdf.is_file() else str(resume_path),
+            "cover_pdf": str(cover_pdf) if cover_pdf.is_file() else "",
+            "prep_brief_md": str(prep_md) if prep_md.is_file() else "",
+            "screening_copy": screening_copy,
+            "status": "QUEUED",
+            "queued_at": now_local.isoformat(timespec="seconds"),
+        }
+        queue_items.append(queue_entry)
+        known_urls.add(norm_u)
+        known_cr.add(cr_key)
+        newly_queued += 1
+        if newly_queued >= 15:
+            break
+
+    quick_links = build_mobile_quick_search_links(profile)
+    save_json(
+        config.mobile_app_queue_path,
+        {
+            "updated_at": now_local.isoformat(timespec="seconds"),
+            "quick_search_links": quick_links,
+            "items": queue_items[-100:],
+        },
+    )
+    if newly_queued > 0:
+        first_new = queue_items[-newly_queued]
+        _send_termux_job_notification(
+            f"Job Pilot: {newly_queued} ready to apply",
+            f"Top match: {first_new['company']} — {first_new['title']} ({first_new['app_label']}). Tap to open or open Dashboard.",
+            open_url=first_new.get("deep_link_url", ""),
+        )
     log_event(
-        f"Loaded resume style from {resume_path} ({resume_style.body_font}, "
-        f"{resume_style.body_font_size}pt, color={resume_style.primary_color_hex}).",
+        f"[Mobile App Queue] Scanned={len(raw_jobs)}, newly_queued={newly_queued}, total_queue={len(queue_items)}.",
         config,
     )
+    return {"scanned": len(raw_jobs), "newly_queued": newly_queued, "total_queue": len(queue_items)}
 
+
+def open_mobile_queue_item(config: AutopilotConfig, item_id: str = "", launch_device_intent: bool = True) -> dict[str, Any]:
+    """Copy screening answers and optionally open the target job inside Android LinkedIn/Naukri/Indeed app."""
+    doc = load_json(config.mobile_app_queue_path) if config.mobile_app_queue_path.exists() else {"items": []}
+    items = list(doc.get("items", []) or [])
+    target = None
+    for it in items:
+        if item_id and str(it.get("id") or "") == item_id:
+            target = it
+            break
+    if target is None and not item_id:
+        for it in reversed(items):
+            if str(it.get("status") or "QUEUED").upper() == "QUEUED":
+                target = it
+                break
+    if target is None:
+        return {"ok": False, "error": "No queued mobile jobs found yet."}
+
+    target["status"] = "OPENED"
+    target["opened_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    doc["items"] = items
+    doc["updated_at"] = target["opened_at"]
+    save_json(config.mobile_app_queue_path, doc)
+
+    copied = _copy_text_to_android_clipboard(str(target.get("screening_copy") or ""))
+    opened_intent = _launch_mobile_deep_link(str(target.get("deep_link_url") or target.get("url") or "")) if launch_device_intent else False
+    return {
+        "ok": True,
+        "item": target,
+        "url": str(target.get("deep_link_url") or target.get("url") or ""),
+        "app_label": str(target.get("app_label") or "Mobile App"),
+        "clipboard_copied": copied,
+        "opened_device_app": opened_intent,
+    }
+
+
+def mark_mobile_queue_item(config: AutopilotConfig, item_id: str, action: str = "APPLIED") -> dict[str, Any]:
+    """Mark a queued mobile job as APPLIED_IN_APP (syncing into applied_jobs.json CRM) or SKIPPED."""
+    doc = load_json(config.mobile_app_queue_path) if config.mobile_app_queue_path.exists() else {"items": []}
+    items = list(doc.get("items", []) or [])
+    target = next((it for it in items if str(it.get("id") or "") == item_id), None)
+    if target is None:
+        raise KeyError(f"Mobile queue item '{item_id}' not found")
+
+    act_up = (action or "APPLIED").strip().upper()
+    now_local = datetime.now().astimezone()
+    if act_up in {"SKIP", "SKIPPED"}:
+        target["status"] = "SKIPPED"
+        target["updated_at"] = now_local.isoformat(timespec="seconds")
+        save_json(config.mobile_app_queue_path, doc)
+        return {"ok": True, "status": "SKIPPED", "item_id": item_id}
+
+    target["status"] = "APPLIED_IN_APP"
+    target["applied_at"] = now_local.isoformat(timespec="seconds")
+    save_json(config.mobile_app_queue_path, doc)
+
+    profile = load_json(config.profile_path) if config.profile_path.exists() else {}
+    applied_data = load_json(config.applied_jobs_path) if config.applied_jobs_path.exists() else {"applications": []}
+    apps = list(applied_data.get("applications", []) or [])
+    ev = MatchEvaluation(
+        job_id=str(target.get("job_id") or target.get("id") or ""),
+        source=str(target.get("source") or target.get("portal") or "mobile_app"),
+        company=str(target.get("company") or ""),
+        title=str(target.get("title") or ""),
+        location=str(target.get("location") or ""),
+        url=str(target.get("url") or ""),
+        eligible=True,
+        match_score=float(target.get("match_score") or 80.0),
+        matched_skills=list(target.get("matched_skills") or []),
+        missing_skills=[],
+        applicant_count=5,
+        age_hours=2.0,
+        rejection_reasons=[],
+        breakdown={},
+    )
+    fu = build_follow_up_drafts(profile, ev, now_local, top_jd_keywords=ev.matched_skills) if profile else {}
+    apps.append(
+        {
+            "job_id": ev.job_id,
+            "company": ev.company,
+            "title": ev.title,
+            "source": f"{target.get('portal', 'mobile')}_app",
+            "location": ev.location,
+            "url": ev.url,
+            "tracking_url": ev.url,
+            "match_score": ev.match_score,
+            "ats_score_before": target.get("ats_score_before"),
+            "ats_score_after": target.get("ats_score_after"),
+            "status": "APPLIED",
+            "pipeline_stage": "Applied",
+            "hitl_decision": "APPLIED_VIA_MOBILE_APP",
+            "applied_at": now_local.isoformat(timespec="seconds"),
+            "resume_pdf": str(target.get("tailored_resume_pdf") or "resume.pdf"),
+            "tailored_resume_pdf": str(target.get("tailored_resume_pdf") or ""),
+            "cover_pdf": str(target.get("cover_pdf") or ""),
+            "prep_brief_md": str(target.get("prep_brief_md") or ""),
+            "matched_skills": ev.matched_skills,
+            "follow_up_drafts": fu,
+        }
+    )
+    applied_data["applications"] = apps
+    applied_data["updated_at"] = now_local.isoformat(timespec="seconds")
+    save_json(config.applied_jobs_path, applied_data)
+    return {"ok": True, "status": "APPLIED_IN_APP", "item_id": item_id, "company": ev.company, "title": ev.title}
+
+
+async def _run_mobile_app_assist_loop(
+    profile: dict[str, Any],
+    applied_data: dict[str, Any],
+    resume_path: Path,
+    resume_style: ResumeStyle,
+    config: AutopilotConfig,
+    now_override: datetime | None = None,
+) -> dict[str, Any]:
+    """Resilient 5-minute Mobile App Queue loop requiring zero Chromium / Node.js driver."""
+    write_pid_info(config.pid_path, os.getpid())
+    save_json(
+        config.session_state_path,
+        {
+            "session_started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "profile_directory": "MOBILE_APP_QUEUE",
+            "cdp_url": "mobile_app://deep_link",
+        },
+    )
     prefs = profile.get("preferences", {})
-    min_wait = float(prefs.get("scan_interval_seconds", prefs.get("scan_interval_min_seconds", 300)))
-    max_wait = float(prefs.get("scan_interval_seconds", prefs.get("scan_interval_max_seconds", min_wait)))
-    config.max_open_tabs = int(prefs.get("max_open_tabs", 10))
+    wait_seconds = float(prefs.get("scan_interval_seconds", prefs.get("scan_interval_min_seconds", 300)))
     cycles_summary: list[dict[str, Any]] = []
+    cycle_idx = 0
+    try:
+        while True:
+            state = read_run_state(config.run_state_path)
+            if state in {"STOPPED", "MISSING"}:
+                log_event(f"run_state.flag is {state}; shutting down Mobile App Queue.", config)
+                break
+            if state != "RUNNING":
+                await asyncio.sleep(5.0)
+                continue
+            try:
+                res = discover_mobile_app_jobs(
+                    profile=profile,
+                    applied_data=applied_data,
+                    resume_path=resume_path,
+                    resume_style=resume_style,
+                    config=config,
+                    now_override=now_override,
+                )
+                cycles_summary.append({"cycle": cycle_idx + 1, **res})
+                save_json(
+                    config.metrics_path,
+                    {
+                        "cycle": cycle_idx + 1,
+                        "scanned": res["scanned"],
+                        "shortlisted": res["newly_queued"],
+                        "processed": res["newly_queued"],
+                        "rejected": max(0, res["scanned"] - res["newly_queued"]),
+                        "mode": "mobile_app_queue",
+                        "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                    },
+                )
+            except Exception as exc:
+                log_event(f"[Mobile App Queue] Cycle #{cycle_idx + 1} recovered from error: {exc}", config)
+            cycle_idx += 1
+            if config.once or config.dry_run:
+                break
+            if await _sleep_with_stop_check(wait_seconds, config.run_state_path) == "STOPPED":
+                break
+    finally:
+        remove_pid_info_if_self(config.pid_path, os.getpid())
+    return {"status": "COMPLETED", "mode": "mobile_app_queue", "cycles": cycles_summary}
 
-    async with async_playwright() as p:
+
+async def _run_browser_session_loop(
+    playwright_cm: Any,
+    profile: dict[str, Any],
+    applied_data: dict[str, Any],
+    resume_path: Path,
+    resume_style: ResumeStyle,
+    config: AutopilotConfig,
+    min_wait: float,
+    max_wait: float,
+    now_override: datetime | None = None,
+) -> dict[str, Any]:
+    """Run browser automation loop with the supplied Playwright or Pure-Python CDP context manager."""
+    cycles_summary: list[dict[str, Any]] = []
+    async with playwright_cm as p:
         try:
             session = await _launch_persistent_context(p, config, profile=profile)
         except Exception as exc:
@@ -8316,6 +9621,130 @@ async def run_autopilot_async(config: AutopilotConfig, now_override: datetime | 
         "dry_run": config.dry_run,
         "cycles": cycles_summary,
     }
+
+
+async def run_autopilot_async(config: AutopilotConfig, now_override: datetime | None = None) -> dict[str, Any]:
+    """
+    Run the resilient 5-minute autopilot loop:
+    - Uses Pure-Python WebSocket CDP automatically on Android Termux or when Playwright Node driver fails.
+    - Runs Mobile App Queue Assist Mode cleanly whenever profile_mode == 'mobile_app' (or mobile Chromium is unavailable).
+    """
+    _configure_termux_playwright_env()
+    is_running, initial_state = ensure_running(config.run_state_path)
+    if not is_running and initial_state == "STOPPED":
+        log_event("run_state.flag is STOPPED; exiting.", config)
+        return {"status": "HALTED", "reason": "run_state.flag is STOPPED", "cycles": []}
+
+    if not config.profile_path.exists():
+        hint = f" --user {config.user_name}" if config.user_name else ""
+        raise FileNotFoundError(
+            f"candidate_profile.json not found at {config.profile_path}. Run '.\\setup{hint}' first."
+        )
+    profile = load_json(config.profile_path)
+    applied_data = load_json(config.applied_jobs_path) if config.applied_jobs_path.exists() else {"applications": []}
+    raw_resume_ref = str(profile.get("resume_file", "resume.pdf") or "resume.pdf").strip()
+    if Path(raw_resume_ref).is_absolute():
+        resume_path = Path(raw_resume_ref)
+    else:
+        ws_resume = config.workspace_dir / raw_resume_ref
+        resume_path = ws_resume if (ws_resume.exists() or config.workspace_dir != config.base_dir) else (config.base_dir / raw_resume_ref)
+    if not resume_path.exists():
+        raise FileNotFoundError(f"Resume PDF not found at {resume_path}")
+    resume_style = inspect_resume_style(resume_path)
+    log_event(
+        f"Loaded resume style from {resume_path} ({resume_style.body_font}, "
+        f"{resume_style.body_font_size}pt, color={resume_style.primary_color_hex}).",
+        config,
+    )
+
+    prefs = profile.get("preferences", {})
+    min_wait = float(prefs.get("scan_interval_seconds", prefs.get("scan_interval_min_seconds", 300)))
+    max_wait = float(prefs.get("scan_interval_seconds", prefs.get("scan_interval_max_seconds", min_wait)))
+    config.max_open_tabs = int(prefs.get("max_open_tabs", 10))
+
+    chrome_mode = str(((profile.get("chrome_profile") or {}).get("profile_mode")) or "auto").strip().lower()
+    if chrome_mode == "mobile_app" and not config.dry_run:
+        log_event("Starting Mobile App Queue Mode (LinkedIn / Naukri / Indeed app deep-links + tailored PDFs).", config)
+        return await _run_mobile_app_assist_loop(
+            profile=profile,
+            applied_data=applied_data,
+            resume_path=resume_path,
+            resume_style=resume_style,
+            config=config,
+            now_override=now_override,
+        )
+
+    prefer_pure_cdp = _is_termux_env() or importlib.util.find_spec("playwright") is None
+    if prefer_pure_cdp:
+        log_event("Starting browser loop with Pure-Python WebSocket CDP driver.", config)
+        try:
+            return await _run_browser_session_loop(
+                _PureCDPPlaywright(),
+                profile=profile,
+                applied_data=applied_data,
+                resume_path=resume_path,
+                resume_style=resume_style,
+                config=config,
+                min_wait=min_wait,
+                max_wait=max_wait,
+                now_override=now_override,
+            )
+        except Exception as cdp_exc:
+            if _is_termux_env() and not config.dry_run:
+                log_event(
+                    f"[Fallback] Termux Chromium CDP unavailable ({cdp_exc}); switching cleanly to Mobile App Queue mode.",
+                    config,
+                )
+                return await _run_mobile_app_assist_loop(
+                    profile=profile,
+                    applied_data=applied_data,
+                    resume_path=resume_path,
+                    resume_style=resume_style,
+                    config=config,
+                    now_override=now_override,
+                )
+            raise
+
+    from playwright.async_api import async_playwright
+
+    try:
+        return await _run_browser_session_loop(
+            async_playwright(),
+            profile=profile,
+            applied_data=applied_data,
+            resume_path=resume_path,
+            resume_style=resume_style,
+            config=config,
+            min_wait=min_wait,
+            max_wait=max_wait,
+            now_override=now_override,
+        )
+    except Exception as exc:
+        err_low = str(exc).lower()
+        driver_failed = any(
+            tok in err_low
+            for tok in (
+                "connection closed while reading from the driver",
+                "unsupported platform",
+                "cannot launch node.js",
+                "exec format error",
+                "no such file or directory",
+            )
+        )
+        if driver_failed:
+            log_event(f"[Engine] Playwright Node driver unavailable ({exc}); switching to Pure-Python WebSocket CDP.", config)
+            return await _run_browser_session_loop(
+                _PureCDPPlaywright(),
+                profile=profile,
+                applied_data=applied_data,
+                resume_path=resume_path,
+                resume_style=resume_style,
+                config=config,
+                min_wait=min_wait,
+                max_wait=max_wait,
+                now_override=now_override,
+            )
+        raise
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -8613,7 +10042,7 @@ def _print_daemon_failure_tail(config: AutopilotConfig, max_lines: int = 10) -> 
 
 def cmd_start(config: AutopilotConfig, verify_logins: bool = False) -> int:
     """Set run_state=RUNNING, auto-approve human_gate.flag, and start daemon without duplicates."""
-    pw_node = _configure_termux_playwright_env()
+    _configure_termux_playwright_env()
     if not config.profile_path.exists():
         hint = f" --user {config.user_name}" if config.user_name else ""
         cli_setup = f".\\setup{hint}" if sys.platform.startswith("win") else f"./setup.sh{hint}"
@@ -8635,19 +10064,8 @@ def cmd_start(config: AutopilotConfig, verify_logins: bool = False) -> int:
             print(f"Pick a resume first via 'python3 autopilot.py pick-resume{hint}' or upload at http://127.0.0.1:8765/profile ({cli_dash}).")
             return 1
 
-    if importlib.util.find_spec("playwright") is None:
-        print("Playwright package is not installed in this Python environment.")
-        fix_cmd = ".\\install" if sys.platform.startswith("win") else "./install.sh"
-        print(f"Run '{fix_cmd}' first (or use './dashboard.sh' for CRM, Tailored PDFs & Prep Drill).")
-        return 1
-
-    if _is_termux_env() and config.use_cdp and not pw_node:
-        print("Android Termux requires Node.js for Playwright Chromium automation.")
-        print("Fix: pkg install -y nodejs chromium && ./install.sh  (then re-run './start.sh').")
-        print("Note: Your Mobile CRM, Tailored PDFs & Prep Drill already work now via './dashboard.sh'.")
-        return 1
-
     chrome_section = prof_cfg.get("chrome_profile") or {}
+    profile_mode = str(chrome_section.get("profile_mode") or "auto").strip().lower()
     cdp_target = str(chrome_section.get("cdp_url") or config.cdp_url)
     chosen_exe = str(chrome_section.get("executable_path") or "").strip()
     exe_cand = (
@@ -8660,17 +10078,20 @@ def cmd_start(config: AutopilotConfig, verify_logins: bool = False) -> int:
         )
     )
     exe_exists = bool(exe_cand and Path(exe_cand).exists())
-    if config.use_cdp and not exe_exists and not _is_cdp_endpoint_chrome(cdp_target):
-        print(
-            "Desktop Chrome/Chromium executable not found and no live Chrome DevTools endpoint "
-            f"is reachable at {cdp_target}."
-        )
-        print(
-            "Fallback notice: Sandboxed environments (such as iPhone iSH / a-Shell or Chromium-less "
-            "containers) still support './setup.sh' and './dashboard.sh' (tailored PDFs, prep drill, "
-            "analytics, and CRM), or you can point chrome_profile.cdp_url to a remote Chrome instance / Docker noVNC."
-        )
-        return 1
+    if profile_mode != "mobile_app" and config.use_cdp and not exe_exists and not _is_cdp_endpoint_chrome(cdp_target):
+        if _is_termux_env():
+            print("Termux Chromium binary not found — running Mobile App Queue Mode (LinkedIn / Naukri / Indeed apps + Chrome).")
+        else:
+            print(
+                "Desktop Chrome/Chromium executable not found and no live Chrome DevTools endpoint "
+                f"is reachable at {cdp_target}."
+            )
+            print(
+                "Fallback notice: Sandboxed environments (such as iPhone iSH / a-Shell or Chromium-less "
+                "containers) still support './setup.sh', Mobile App Queue mode, and './dashboard.sh' "
+                "(tailored PDFs, prep drill, analytics, and CRM), or point chrome_profile.cdp_url to remote Chrome."
+            )
+            return 1
 
     existing = read_pid_info(config.pid_path)
     if existing and is_pid_alive(existing["pid"]):
@@ -9559,28 +10980,29 @@ def _select_browser_and_profile_interactively(
     non_interactive: bool,
 ) -> dict[str, str]:
     """
-    Let every user choose which browser executable to launch AND choose either a brand-new
-    blank browser profile from scratch OR one of their own detected local Chrome profiles.
-    Never leaks another user's identity when no matching Local State exists.
+    Single clean Chrome-only selector matching the Resume Picker UX:
+    lets the user pick Chrome / Termux Chromium, an existing local Chrome profile (if present),
+    a Fresh Blank Chrome session, or Mobile App Queue Mode (LinkedIn / Naukri / Indeed apps + Chrome).
     """
-    browsers = detect_available_browsers()
-    chosen_browser_name = browsers[0]["name"] if browsers else ""
-    chosen_exe = browsers[0]["executable_path"] if browsers else ""
-    chosen_ud_dir = browsers[0]["user_data_dir"] if browsers else str(config.source_chrome_user_data_dir)
-    chosen_mode = "fresh"
+    browsers = detect_available_browsers(chrome_only=True)
+    primary = browsers[0] if browsers else None
+    chosen_browser_name = primary["name"] if primary else "Mobile Apps + Chrome"
+    chosen_exe = primary["executable_path"] if primary else ""
+    chosen_ud_dir = primary["user_data_dir"] if primary else ""
+    chosen_mode = "fresh" if primary else "mobile_app"
     chosen_prof_dir = ""
     chrome_display = ""
     chrome_email = user_email
 
     is_interactive = (not non_interactive) and bool(sys.stdin and sys.stdin.isatty())
     if not is_interactive:
-        # Never inherit an unrelated PC profile silently in non-interactive setups unless exact match exists
-        det = _detect_chrome_profile_info(Path(chosen_ud_dir), user_name, user_email) if chosen_ud_dir else {}
-        if det.get("profile_dir") and det.get("email", "").lower() == user_email.strip().lower() and user_email.strip():
-            chosen_mode = "clone_existing"
-            chosen_prof_dir = str(det["profile_dir"])
-            chrome_display = str(det.get("display_name") or "")
-            chrome_email = str(det.get("email") or user_email)
+        if chosen_ud_dir and user_email.strip():
+            det = _detect_chrome_profile_info(Path(chosen_ud_dir), user_name, user_email)
+            if det.get("profile_dir") and det.get("email", "").lower() == user_email.strip().lower():
+                chosen_mode = "clone_existing"
+                chosen_prof_dir = str(det["profile_dir"])
+                chrome_display = str(det.get("display_name") or "")
+                chrome_email = str(det.get("email") or user_email)
         return {
             "browser_name": chosen_browser_name,
             "executable_path": chosen_exe,
@@ -9592,21 +11014,69 @@ def _select_browser_and_profile_interactively(
             "cdp_url": config.cdp_url,
         }
 
-    print("\n--- Choose Browser for Automation ---")
-    if browsers:
-        for i, br in enumerate(browsers, start=1):
-            print(f"  [{i}] {br['name']} ({br['executable_path']})")
-    else:
-        print("  (No desktop Chrome/Chromium binary found automatically on this device.)")
-    print("  [C] Enter custom Chrome / Chromium executable path")
-    print("  [S] Skip browser config for now (CRM, Tailored PDFs, Prep Drill & remote CDP mode)")
+    is_termux = _is_termux_env()
+    local_profiles = list_chrome_profiles(Path(chosen_ud_dir)) if chosen_ud_dir else []
+    options: list[dict[str, str]] = []
 
-    default_b_choice = "1" if browsers else "S"
-    b_choice = _prompt_with_default("Choose browser option", default_b_choice, False).strip()
-    if b_choice.lower() == "s":
+    print("\n--- Choose Chrome Browser ---")
+    if is_termux:
+        if primary:
+            options.append(
+                {
+                    "browser_name": primary["name"],
+                    "executable_path": primary["executable_path"],
+                    "user_data_dir": primary["user_data_dir"],
+                    "profile_mode": "fresh",
+                    "profile_directory": "",
+                    "display_name": "",
+                    "email": user_email,
+                }
+            )
+            print(f"  [1] {primary['name']} — Fresh Blank Chrome Auto-Apply")
+        print("  [M] Mobile Chrome + LinkedIn / Naukri / Indeed Apps (One-Tap App Deep-Link Queue)")
+        print("  [C] Custom Chrome / Chromium path")
+        default_opt = "1" if options else "M"
+    else:
+        print("  [0] Fresh Blank Chrome Session (clean start — sign in inside Chrome when it opens)")
+        for lp in local_profiles:
+            idx = len(options) + 1
+            mail_txt = f" ({lp['email']})" if lp["email"] else ""
+            print(f"  [{idx}] {chosen_browser_name} — {lp['display_name']}{mail_txt}")
+            options.append(
+                {
+                    "browser_name": chosen_browser_name,
+                    "executable_path": chosen_exe,
+                    "user_data_dir": chosen_ud_dir,
+                    "profile_mode": "clone_existing",
+                    "profile_directory": lp["profile_dir"],
+                    "display_name": lp["display_name"],
+                    "email": lp["email"] or user_email,
+                }
+            )
+        if not options and primary:
+            print(f"  (Using: {primary['name']} -> {primary['executable_path']})")
+        print("  [M] Mobile / App Deep-Link Queue Mode (LinkedIn / Naukri / Indeed apps + Tailored PDFs)")
+        print("  [C] Custom Chrome / Chromium path")
+        default_opt = "0" if primary else "M"
+
+    choice = _prompt_with_default("Choose Chrome option", default_opt, False).strip()
+    low = choice.lower()
+    if low == "m":
         return {
-            "browser_name": "",
+            "browser_name": "Mobile Chrome + LinkedIn / Naukri / Indeed Apps",
             "executable_path": "",
+            "user_data_dir": "",
+            "profile_directory": "",
+            "profile_mode": "mobile_app",
+            "display_name": "",
+            "email": user_email,
+            "cdp_url": config.cdp_url,
+        }
+    if low == "c":
+        custom_path = _prompt_with_default("Full path to Chrome / Chromium executable", "", False).strip('"').strip("'")
+        return {
+            "browser_name": Path(custom_path).stem or "Chrome",
+            "executable_path": custom_path,
             "user_data_dir": "",
             "profile_directory": "",
             "profile_mode": "fresh",
@@ -9614,47 +11084,18 @@ def _select_browser_and_profile_interactively(
             "email": user_email,
             "cdp_url": config.cdp_url,
         }
-    if b_choice.lower() == "c":
-        custom_path = _prompt_with_default("Full path to Chrome / Chromium executable", "", False).strip('"').strip("'")
-        chosen_exe = custom_path
-        chosen_browser_name = Path(custom_path).stem or "Custom Browser"
-        chosen_ud_dir = ""
-    elif b_choice.isdigit() and 1 <= int(b_choice) <= len(browsers):
-        picked = browsers[int(b_choice) - 1]
-        chosen_browser_name = picked["name"]
-        chosen_exe = picked["executable_path"]
-        chosen_ud_dir = picked["user_data_dir"]
-
-    print("\n--- Choose Browser Profile ---")
-    print("  [0] Start FRESH Blank Browser Profile from Scratch (clean empty session — sign in to your own Google/job sites)")
-    local_profiles = list_chrome_profiles(Path(chosen_ud_dir)) if chosen_ud_dir else []
-    for i, lp in enumerate(local_profiles, start=1):
-        mail_txt = f" ({lp['email']})" if lp["email"] else ""
-        print(f"  [{i}] {lp['profile_dir']} — {lp['display_name']}{mail_txt}")
-    if not local_profiles:
-        print("  (No existing local browser profiles found on this device — using Fresh Blank Profile.)")
-
-    p_choice = _prompt_with_default("Choose profile [0 for fresh blank]", "0", False).strip()
-    if p_choice.isdigit() and 1 <= int(p_choice) <= len(local_profiles):
-        sel = local_profiles[int(p_choice) - 1]
-        chosen_mode = "clone_existing"
-        chosen_prof_dir = sel["profile_dir"]
-        chrome_display = sel["display_name"]
-        chrome_email = sel["email"] or user_email
-    else:
-        chosen_mode = "fresh"
-        chosen_prof_dir = ""
-        chrome_display = _prompt_with_default("Browser Profile Label (optional, e.g. Personal)", "", False)
-        chrome_email = _prompt_with_default("Your Google / Job Portal Email (optional)", user_email, False)
+    if choice.isdigit() and 1 <= int(choice) <= len(options):
+        sel = options[int(choice) - 1]
+        return {**sel, "cdp_url": config.cdp_url}
 
     return {
         "browser_name": chosen_browser_name,
         "executable_path": chosen_exe,
         "user_data_dir": chosen_ud_dir,
-        "profile_directory": chosen_prof_dir,
-        "profile_mode": chosen_mode,
-        "display_name": chrome_display,
-        "email": chrome_email,
+        "profile_directory": "",
+        "profile_mode": "fresh" if chosen_exe else "mobile_app",
+        "display_name": "",
+        "email": user_email,
         "cdp_url": config.cdp_url,
     }
 
@@ -9924,6 +11365,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     pick_p.add_argument("--resume", default="", help="Optional direct path to source resume PDF file.")
     _add_workspace_flags(pick_p, suppress_default=True)
 
+    open_p = sub.add_parser("open-next", help="Copy answers & open next queued job directly in LinkedIn / Naukri / Indeed app.")
+    open_p.add_argument("--id", default="", help="Optional queue item ID.")
+    _add_workspace_flags(open_p, suppress_default=True)
+
     start_p = sub.add_parser("start", help="Set RUNNING and launch background autopilot daemon.")
     start_p.add_argument("--verify-logins", action="store_true", help="Pause for initial login verification popup on start.")
     _add_workspace_flags(start_p, suppress_default=True)
@@ -9966,6 +11411,13 @@ def main() -> None:
         )
     if args.command == "pick-resume":
         sys.exit(cmd_pick_resume(cfg, resume_arg=str(getattr(args, "resume", "") or "")))
+    if args.command == "open-next":
+        res = open_mobile_queue_item(cfg, item_id=str(getattr(args, "id", "") or ""), launch_device_intent=True)
+        if res.get("ok"):
+            print(f"Opened in {res.get('app_label')}: {res.get('url')} (clipboard_copied={res.get('clipboard_copied')})")
+            sys.exit(0)
+        print(res.get("error") or "No queued jobs.")
+        sys.exit(1)
     if args.command == "start":
         sys.exit(cmd_start(cfg, verify_logins=bool(getattr(args, "verify_logins", False))))
     if args.command == "stop":

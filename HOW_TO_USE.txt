@@ -69,8 +69,9 @@ ALL-IN-ONE ONE-COMMAND INSTALL BY DEVICE
   iPhone locally for Tailored PDFs, Cover Letters, Interview Prep Q&As,
   and CRM tracking — or pair over Wi-Fi/Cloud VPS for 24/7 auto-apply.
   Always use "./script.sh" (forward slash) on Mac/Android/iPhone and
-  ".\script" (backslash) on Windows. Choose "[0] Fresh Blank Profile"
-  or run "--fresh" in setup whenever starting cleanly on a new device.
+  ".\script" (backslash) on Windows. Choose "[M]" for Mobile Chrome +
+  LinkedIn/Naukri/Indeed App Queue Mode, or "[0]" Fresh Blank Chrome
+  ("--fresh" wipes old setup data cleanly on any new device).
 
 ----------------------------------------------------------------------
 EVERYDAY COMMANDS
